@@ -1,13 +1,13 @@
 import { Hono } from "hono";
-import { CLUSTERS, ClusterId, isClusterId } from "./solana/clusters";
+import { CLUSTERS, ClusterId, isClusterId } from "./solana/clusters.js";
 import {
   fetchLiveSamples,
   inspectTransaction,
   runDevnetSandbox,
   SandboxScenario,
   simulateBase64Transaction,
-} from "./solana/analyzer";
-import { APP_JS, INDEX_HTML, STYLES_CSS } from "./ui";
+} from "./solana/analyzer.js";
+import { APP_JS, INDEX_HTML, STYLES_CSS } from "./ui.js";
 
 function parseCluster(value: unknown): ClusterId {
   if (typeof value === "string" && isClusterId(value)) {

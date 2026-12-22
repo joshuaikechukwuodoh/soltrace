@@ -1,4 +1,4 @@
-import { getProgramInfo } from "./programs";
+import { getProgramInfo } from "./programs.js";
 
 export interface InvocationNode {
   id: string;

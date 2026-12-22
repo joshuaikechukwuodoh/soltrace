@@ -10,10 +10,10 @@ import {
   TransactionMessage,
   VersionedTransaction,
 } from "@solana/web3.js";
-import { ClusterId, getExplorerTxUrl, resolveRpcUrl } from "./clusters";
-import { decodeSolanaError, ErrorDiagnosis } from "./errors";
-import { ParsedLogTrace, parseExecutionLogs } from "./logs";
-import { getProgramInfo } from "./programs";
+import { ClusterId, getExplorerTxUrl, resolveRpcUrl } from "./clusters.js";
+import { decodeSolanaError, ErrorDiagnosis } from "./errors.js";
+import { ParsedLogTrace, parseExecutionLogs } from "./logs.js";
+import { getProgramInfo } from "./programs.js";
 
 const MEMO_V2_PROGRAM_ID = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 
