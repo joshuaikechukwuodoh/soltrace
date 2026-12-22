@@ -146,6 +146,7 @@ export function createApp() {
     c.header("Content-Type", "application/javascript; charset=utf-8");
     return c.body(APP_JS);
   });
+  app.get("/favicon.ico", (c) => c.body(null, 204));
 
   app.onError((err, c) => {
     console.error("SolTrace error:", err);
