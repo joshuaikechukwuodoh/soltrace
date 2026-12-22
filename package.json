@@ -4,8 +4,8 @@
   "description": "Pre-flight Solana transaction simulator, compute-unit profiler, and human-readable debugger.",
   "type": "module",
   "scripts": {
-    "dev": "bun --watch src/index.ts",
-    "start": "bun src/index.ts",
+    "dev": "bun --watch --port 3005 src/index.ts",
+    "start": "bun --port 3005 src/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },

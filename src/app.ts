@@ -1,6 +1,4 @@
 import { Hono } from "hono";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { CLUSTERS, ClusterId, isClusterId } from "./solana/clusters";
 import {
   fetchLiveSamples,
@@ -9,12 +7,7 @@ import {
   SandboxScenario,
   simulateBase64Transaction,
 } from "./solana/analyzer";
-
-const PUBLIC_DIR = resolve(process.cwd(), "public");
-
-function loadAsset(filename: string): string {
-  return readFileSync(resolve(PUBLIC_DIR, filename), "utf8");
-}
+import { APP_JS, INDEX_HTML, STYLES_CSS } from "./ui";
 
 function parseCluster(value: unknown): ClusterId {
   if (typeof value === "string" && isClusterId(value)) {
@@ -143,15 +136,20 @@ export function createApp() {
     }
   });
 
-  // Frontend assets (for local Bun dev; Vercel serves public/ directly from CDN)
-  app.get("/", (c) => c.html(loadAsset("index.html")));
+  // Frontend assets (bundled in-memory — zero filesystem dependency on Vercel/serverless)
+  app.get("/", (c) => c.html(INDEX_HTML));
   app.get("/styles.css", (c) => {
     c.header("Content-Type", "text/css; charset=utf-8");
-    return c.body(loadAsset("styles.css"));
+    return c.body(STYLES_CSS);
   });
   app.get("/app.js", (c) => {
     c.header("Content-Type", "application/javascript; charset=utf-8");
-    return c.body(loadAsset("app.js"));
+    return c.body(APP_JS);
+  });
+
+  app.onError((err, c) => {
+    console.error("SolTrace error:", err);
+    return c.json({ error: { message: err.message || "Internal server error" } }, 500);
   });
 
   return app;

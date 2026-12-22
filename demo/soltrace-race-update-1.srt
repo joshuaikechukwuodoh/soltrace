@@ -1,0 +1,27 @@
+1
+00:00:00,990 --> 00:00:09,840
+Hi builders! For Superteam Vietnam's Winter Challenge, I'm building SolTrace — a free Solana pre-flight simulator, CU profiler & error debugger.
+
+2
+00:00:09,990 --> 00:00:21,342
+Zero SOL needed: clicking Run Live Devnet Simulation builds a real v0 transaction with ComputeBudget + SPL Memo v2 and profiles exact Compute Units.
+
+3
+00:00:21,492 --> 00:00:32,842
+When a transaction fails, Solana normally shows opaque hex codes like 0x1. SolTrace decodes System, SPL Token & Anchor errors into plain English with fixes.
+
+4
+00:00:32,992 --> 00:00:42,844
+You can also load any raw base64 legacy or v0 transaction into the Pre-Flight Simulator to test it with automatic blockhash replacement before signing.
+
+5
+00:00:42,994 --> 00:00:53,844
+Where I got stuck today: scanning getBlock & getLargestAccounts on public Devnet RPC caused 429 rate limits and InvalidAccountForFee errors.
+
+6
+00:00:53,994 --> 00:01:04,846
+Fix: switching to getSignaturesForAddress on SPL Memo v2 + 10-minute caching eliminated 429s and returns live Devnet txs with full SOL & SPL token diffs.
+
+7
+00:01:04,996 --> 00:01:13,347
+Next up: Vercel deployment and Anchor IDL decoding! Code is open-source at github.com/joshuaikechukwuodoh/soltrace. Thanks @SuperteamVN & @solana!
