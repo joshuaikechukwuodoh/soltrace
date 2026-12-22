@@ -155,6 +155,7 @@ document.getElementById("loadIntoSimBtn").addEventListener("click", () => {
   if (!lastSandboxBase64) return;
   document.getElementById("base64Input").value = lastSandboxBase64;
   document.querySelector('[data-tab="simulate"]').click();
+  window.scrollTo({ top: 0, behavior: "smooth" });
 });
 
 function renderCpiNode(node) {
@@ -224,7 +225,7 @@ function renderResult(data) {
     },
     {
       label: "Tx Version",
-      value: `v${data.version}`,
+      value: data.version === "legacy" ? "Legacy" : `v${data.version}`,
       cls: "",
     },
     {

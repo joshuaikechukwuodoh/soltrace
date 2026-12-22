@@ -1,4 +1,6 @@
 import { Hono } from "hono";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { CLUSTERS, ClusterId, isClusterId } from "./solana/clusters";
 import {
   fetchLiveSamples,
@@ -8,8 +10,10 @@ import {
   simulateBase64Transaction,
 } from "./solana/analyzer";
 
-async function loadAsset(filename: string): Promise<string> {
-  return await Bun.file(new URL(`./public/${filename}`, import.meta.url)).text();
+const PUBLIC_DIR = resolve(process.cwd(), "public");
+
+function loadAsset(filename: string): string {
+  return readFileSync(resolve(PUBLIC_DIR, filename), "utf8");
 }
 
 function parseCluster(value: unknown): ClusterId {
@@ -139,15 +143,15 @@ export function createApp() {
     }
   });
 
-  // Frontend assets
-  app.get("/", async (c) => c.html(await loadAsset("index.html")));
-  app.get("/styles.css", async (c) => {
+  // Frontend assets (for local Bun dev; Vercel serves public/ directly from CDN)
+  app.get("/", (c) => c.html(loadAsset("index.html")));
+  app.get("/styles.css", (c) => {
     c.header("Content-Type", "text/css; charset=utf-8");
-    return c.body(await loadAsset("styles.css"));
+    return c.body(loadAsset("styles.css"));
   });
-  app.get("/app.js", async (c) => {
+  app.get("/app.js", (c) => {
     c.header("Content-Type", "application/javascript; charset=utf-8");
-    return c.body(await loadAsset("app.js"));
+    return c.body(loadAsset("app.js"));
   });
 
   return app;
