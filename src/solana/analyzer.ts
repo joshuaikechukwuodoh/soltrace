@@ -1,21 +1,21 @@
-import {
-  ComputeBudgetProgram,
-  Connection,
-  Keypair,
-  LAMPORTS_PER_SOL,
-  PublicKey,
-  SystemProgram,
-  Transaction,
-  TransactionInstruction,
-  TransactionMessage,
-  VersionedTransaction,
-} from "@solana/web3.js";
 import { ClusterId, getExplorerTxUrl, resolveRpcUrl } from "./clusters.js";
 import { decodeSolanaError, ErrorDiagnosis } from "./errors.js";
 import { ParsedLogTrace, parseExecutionLogs } from "./logs.js";
 import { getProgramInfo } from "./programs.js";
+import {
+  buildUnsignedV0Base64,
+  decodeWireTransaction,
+  encodeSetComputeUnitLimit,
+  encodeSetComputeUnitPrice,
+  encodeSystemTransfer,
+  randomPubkeyBase58,
+  SimpleInstructionInput,
+} from "./wire.js";
 
-const MEMO_V2_PROGRAM_ID = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+const LAMPORTS_PER_SOL = 1_000_000_000;
+const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
+const COMPUTE_BUDGET_PROGRAM_ID = "ComputeBudget111111111111111111111111111111";
+const MEMO_V2_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 
 export interface DecodedInstruction {
   index: number;
@@ -92,13 +92,80 @@ export type SandboxScenario =
   | "insufficient_sol_error"
   | "unfunded_fee_payer";
 
-function createConnection(cluster: ClusterId, customRpcUrl?: string): Connection {
-  const rpcUrl = resolveRpcUrl(cluster, customRpcUrl);
-  return new Connection(rpcUrl, "confirmed");
+interface RpcResponse<T> {
+  result?: T;
+  error?: { code: number; message: string };
+}
+
+async function rpcCall<T>(rpcUrl: string, method: string, params: unknown[]): Promise<T> {
+  const res = await fetch(rpcUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method,
+      params,
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Solana RPC HTTP ${res.status} (${res.statusText})`);
+  }
+
+  const json = (await res.json()) as RpcResponse<T>;
+  if (json.error) {
+    throw new Error(`Solana RPC error ${json.error.code}: ${json.error.message}`);
+  }
+  return json.result as T;
 }
 
 function lamportsToSol(lamports: number): number {
   return Math.round((lamports / LAMPORTS_PER_SOL) * 1e9) / 1e9;
+}
+
+interface ParsedTxRpcResult {
+  slot: number;
+  blockTime?: number | null;
+  version?: number | "legacy";
+  meta?: {
+    err: unknown;
+    fee: number;
+    preBalances: number[];
+    postBalances: number[];
+    preTokenBalances?: Array<{
+      accountIndex: number;
+      mint: string;
+      owner?: string;
+      uiTokenAmount: {
+        decimals: number;
+        uiAmount: number | null;
+        uiAmountString?: string;
+      };
+    }>;
+    postTokenBalances?: Array<{
+      accountIndex: number;
+      mint: string;
+      owner?: string;
+      uiTokenAmount: {
+        decimals: number;
+        uiAmount: number | null;
+        uiAmountString?: string;
+      };
+    }>;
+    logMessages?: string[] | null;
+    computeUnitsConsumed?: number;
+  } | null;
+  transaction: {
+    message: {
+      accountKeys: Array<{ pubkey: string; signer: boolean; writable: boolean }>;
+      instructions: Array<{
+        programId: string;
+        accounts?: string[];
+        parsed?: { type?: string; info?: Record<string, unknown> } | string;
+      }>;
+    };
+  };
 }
 
 export async function inspectTransaction(
@@ -111,11 +178,15 @@ export async function inspectTransaction(
     throw new Error("Please provide a valid Solana transaction signature.");
   }
 
-  const connection = createConnection(cluster, customRpcUrl);
-  const tx = await connection.getParsedTransaction(trimmed, {
-    maxSupportedTransactionVersion: 0,
-    commitment: "confirmed",
-  });
+  const rpcUrl = resolveRpcUrl(cluster, customRpcUrl);
+  const tx = await rpcCall<ParsedTxRpcResult | null>(rpcUrl, "getTransaction", [
+    trimmed,
+    {
+      encoding: "jsonParsed",
+      maxSupportedTransactionVersion: 0,
+      commitment: "confirmed",
+    },
+  ]);
 
   if (!tx || !tx.meta) {
     throw new Error(
@@ -125,17 +196,16 @@ export async function inspectTransaction(
 
   const accountKeys = tx.transaction.message.accountKeys;
   const instructions: DecodedInstruction[] = tx.transaction.message.instructions.map((ix, index) => {
-    const programId = ix.programId.toBase58();
+    const programId = ix.programId;
     const info = getProgramInfo(programId);
-    if ("parsed" in ix && ix.parsed && typeof ix.parsed === "object") {
-      const parsedObj = ix.parsed as { type?: string; info?: Record<string, unknown> };
+    if (ix.parsed && typeof ix.parsed === "object") {
       return {
         index,
         programId,
         programName: info.name,
         category: info.category,
-        parsedType: parsedObj.type ?? null,
-        parsedInfo: parsedObj.info ?? null,
+        parsedType: ix.parsed.type ?? null,
+        parsedInfo: ix.parsed.info ?? null,
         accountCount: 0,
       };
     }
@@ -146,7 +216,7 @@ export async function inspectTransaction(
       category: info.category,
       parsedType: null,
       parsedInfo: null,
-      accountCount: "accounts" in ix ? ix.accounts.length : 0,
+      accountCount: Array.isArray(ix.accounts) ? ix.accounts.length : 0,
     };
   });
 
@@ -162,7 +232,7 @@ export async function inspectTransaction(
     if (!key) continue;
     if (deltaLamports !== 0 || i === 0) {
       solDiffs.push({
-        address: key.pubkey.toBase58(),
+        address: key.pubkey,
         beforeLamports,
         afterLamports,
         deltaLamports,
@@ -249,69 +319,13 @@ export async function inspectTransaction(
   };
 }
 
-function deserializeBase64Transaction(base64Tx: string): {
-  tx: VersionedTransaction;
-  version: string;
-  instructions: DecodedInstruction[];
-} {
-  const cleaned = base64Tx.trim().replace(/\s+/g, "");
-  if (!cleaned) {
-    throw new Error("Base64 transaction payload is empty.");
-  }
-
-  const bytes = Buffer.from(cleaned, "base64");
-  if (bytes.length < 32) {
-    throw new Error("Decoded transaction is too short to be a valid Solana transaction.");
-  }
-
-  try {
-    const versioned = VersionedTransaction.deserialize(bytes);
-    const staticKeys = versioned.message.staticAccountKeys;
-    const instructions: DecodedInstruction[] = versioned.message.compiledInstructions.map(
-      (ix, index) => {
-        const programKey = staticKeys[ix.programIdIndex];
-        const programId = programKey ? programKey.toBase58() : `UnknownIndex(${ix.programIdIndex})`;
-        const info = getProgramInfo(programId);
-        return {
-          index,
-          programId,
-          programName: info.name,
-          category: info.category,
-          parsedType: null,
-          parsedInfo: null,
-          accountCount: ix.accountKeyIndexes.length,
-        };
-      }
-    );
-    return {
-      tx: versioned,
-      version: String(versioned.version),
-      instructions,
-    };
-  } catch {
-    // Fallback for legacy Transaction wire format
-    const legacy = Transaction.from(bytes);
-    const message = legacy.compileMessage();
-    const versioned = new VersionedTransaction(message, legacy.signatures.map((s) => s.signature ?? new Uint8Array(64)));
-    const instructions: DecodedInstruction[] = legacy.instructions.map((ix, index) => {
-      const programId = ix.programId.toBase58();
-      const info = getProgramInfo(programId);
-      return {
-        index,
-        programId,
-        programName: info.name,
-        category: info.category,
-        parsedType: null,
-        parsedInfo: null,
-        accountCount: ix.keys.length,
-      };
-    });
-    return {
-      tx: versioned,
-      version: "legacy",
-      instructions,
-    };
-  }
+interface SimulateRpcResult {
+  value: {
+    err: unknown;
+    logs: string[] | null;
+    unitsConsumed?: number;
+    returnData?: { programId: string; data: [string, string] } | null;
+  };
 }
 
 export async function simulateBase64Transaction(
@@ -320,13 +334,31 @@ export async function simulateBase64Transaction(
   customRpcUrl?: string,
   replaceRecentBlockhash = true
 ): Promise<SimulateResult> {
-  const { tx, version, instructions } = deserializeBase64Transaction(base64Tx);
-  const connection = createConnection(cluster, customRpcUrl);
-
-  const sim = await connection.simulateTransaction(tx, {
-    sigVerify: false,
-    replaceRecentBlockhash,
+  const cleaned = base64Tx.trim().replace(/\s+/g, "");
+  const decoded = decodeWireTransaction(cleaned);
+  const instructions: DecodedInstruction[] = decoded.instructions.map((ix, index) => {
+    const info = getProgramInfo(ix.programId);
+    return {
+      index,
+      programId: ix.programId,
+      programName: info.name,
+      category: info.category,
+      parsedType: null,
+      parsedInfo: null,
+      accountCount: ix.accountCount,
+    };
   });
+
+  const rpcUrl = resolveRpcUrl(cluster, customRpcUrl);
+  const sim = await rpcCall<SimulateRpcResult>(rpcUrl, "simulateTransaction", [
+    cleaned,
+    {
+      encoding: "base64",
+      sigVerify: false,
+      replaceRecentBlockhash,
+      commitment: "confirmed",
+    },
+  ]);
 
   const rawLogs = sim.value.logs ?? [];
   const trace = parseExecutionLogs(rawLogs);
@@ -343,7 +375,7 @@ export async function simulateBase64Transaction(
   return {
     mode: "simulate",
     cluster,
-    version,
+    version: decoded.version,
     status: sim.value.err ? "failed" : "success",
     computeUnitsConsumed: sim.value.unitsConsumed ?? trace.totalComputeUnitsFromLogs,
     instructions,
@@ -354,22 +386,25 @@ export async function simulateBase64Transaction(
   };
 }
 
-let cachedDevnetFundedPubkey: { pubkey: PublicKey; fetchedAt: number } | null = null;
+let cachedDevnetFundedPubkey: { pubkey: string; fetchedAt: number } | null = null;
 
-async function findActiveFundedAccount(connection: Connection): Promise<PublicKey> {
+async function findActiveFundedAccount(rpcUrl: string): Promise<string> {
   if (cachedDevnetFundedPubkey && Date.now() - cachedDevnetFundedPubkey.fetchedAt < 10 * 60 * 1000) {
     return cachedDevnetFundedPubkey.pubkey;
   }
 
-  // Fetch a recent confirmed Memo v2 tx and read its fee payer (guaranteed funded System-owned account)
   try {
-    const sigs = await connection.getSignaturesForAddress(MEMO_V2_PROGRAM_ID, { limit: 1 }, "confirmed");
+    const sigs = await rpcCall<Array<{ signature: string; slot: number }>>(
+      rpcUrl,
+      "getSignaturesForAddress",
+      [MEMO_V2_PROGRAM_ID, { limit: 1, commitment: "confirmed" }]
+    );
     const firstSig = sigs[0]?.signature;
     if (firstSig) {
-      const tx = await connection.getParsedTransaction(firstSig, {
-        maxSupportedTransactionVersion: 0,
-        commitment: "confirmed",
-      });
+      const tx = await rpcCall<ParsedTxRpcResult | null>(rpcUrl, "getTransaction", [
+        firstSig,
+        { encoding: "jsonParsed", maxSupportedTransactionVersion: 0, commitment: "confirmed" },
+      ]);
       const payer = tx?.transaction.message.accountKeys[0]?.pubkey;
       if (payer) {
         cachedDevnetFundedPubkey = { pubkey: payer, fetchedAt: Date.now() };
@@ -380,63 +415,73 @@ async function findActiveFundedAccount(connection: Connection): Promise<PublicKe
     // Ignore and fall back
   }
 
-  return Keypair.generate().publicKey;
+  return randomPubkeyBase58();
 }
 
 export async function runDevnetSandbox(scenario: SandboxScenario): Promise<SimulateResult> {
   const cluster: ClusterId = "devnet";
-  const connection = createConnection(cluster);
-  const { blockhash } = await connection.getLatestBlockhash("confirmed");
+  const rpcUrl = resolveRpcUrl(cluster);
+  const bhRes = await rpcCall<{ value: { blockhash: string } }>(rpcUrl, "getLatestBlockhash", [
+    { commitment: "confirmed" },
+  ]);
+  const blockhash = bhRes.value.blockhash;
 
-  let payer: PublicKey;
-  let instructions: TransactionInstruction[];
+  let payer: string;
+  let instructions: SimpleInstructionInput[];
   let scenarioLabel: string;
 
   if (scenario === "memo_and_compute_budget") {
-    payer = await findActiveFundedAccount(connection);
+    payer = await findActiveFundedAccount(rpcUrl);
     scenarioLabel = "ComputeBudget + SPL Memo v2 (Live Devnet Pre-Flight)";
     instructions = [
-      ComputeBudgetProgram.setComputeUnitLimit({ units: 40_000 }),
-      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 5_000 }),
-      new TransactionInstruction({
+      {
+        programId: COMPUTE_BUDGET_PROGRAM_ID,
+        accounts: [],
+        data: encodeSetComputeUnitLimit(40_000),
+      },
+      {
+        programId: COMPUTE_BUDGET_PROGRAM_ID,
+        accounts: [],
+        data: encodeSetComputeUnitPrice(5_000n),
+      },
+      {
         programId: MEMO_V2_PROGRAM_ID,
-        keys: [{ pubkey: payer, isSigner: true, isWritable: false }],
-        data: Buffer.from("SolTrace Pre-Flight Devnet Verification", "utf8"),
-      }),
+        accounts: [{ pubkey: payer, isSigner: true, isWritable: false }],
+        data: new TextEncoder().encode("SolTrace Pre-Flight Devnet Verification"),
+      },
     ];
   } else if (scenario === "insufficient_sol_error") {
-    payer = await findActiveFundedAccount(connection);
-    const recipient = Keypair.generate().publicKey;
+    payer = await findActiveFundedAccount(rpcUrl);
+    const recipient = randomPubkeyBase58();
     scenarioLabel = "System Program Transfer Overflow (Error Diagnosis Demo)";
     instructions = [
-      ComputeBudgetProgram.setComputeUnitLimit({ units: 20_000 }),
-      SystemProgram.transfer({
-        fromPubkey: payer,
-        toPubkey: recipient,
-        lamports: 999_999_999 * LAMPORTS_PER_SOL,
-      }),
+      {
+        programId: COMPUTE_BUDGET_PROGRAM_ID,
+        accounts: [],
+        data: encodeSetComputeUnitLimit(20_000),
+      },
+      {
+        programId: SYSTEM_PROGRAM_ID,
+        accounts: [
+          { pubkey: payer, isSigner: true, isWritable: true },
+          { pubkey: recipient, isSigner: false, isWritable: true },
+        ],
+        data: encodeSystemTransfer(999_999_999n * BigInt(LAMPORTS_PER_SOL)),
+      },
     ];
   } else {
-    payer = Keypair.generate().publicKey;
+    payer = randomPubkeyBase58();
     scenarioLabel = "Unfunded Fee Payer (AccountNotFound Diagnosis Demo)";
     instructions = [
-      new TransactionInstruction({
+      {
         programId: MEMO_V2_PROGRAM_ID,
-        keys: [{ pubkey: payer, isSigner: true, isWritable: false }],
-        data: Buffer.from("Hello from an unfunded keypair", "utf8"),
-      }),
+        accounts: [{ pubkey: payer, isSigner: true, isWritable: false }],
+        data: new TextEncoder().encode("Hello from an unfunded keypair"),
+      },
     ];
   }
 
-  const messageV0 = new TransactionMessage({
-    payerKey: payer,
-    recentBlockhash: blockhash,
-    instructions,
-  }).compileToV0Message();
-
-  const vtx = new VersionedTransaction(messageV0);
-  const base64Transaction = Buffer.from(vtx.serialize()).toString("base64");
-
+  const base64Transaction = buildUnsignedV0Base64(payer, blockhash, instructions);
   const result = await simulateBase64Transaction(base64Transaction, cluster, undefined, true);
   return {
     ...result,
@@ -449,8 +494,12 @@ export async function fetchLiveSamples(
   cluster: ClusterId,
   customRpcUrl?: string
 ): Promise<LiveSampleTx[]> {
-  const connection = createConnection(cluster, customRpcUrl);
-  const sigs = await connection.getSignaturesForAddress(MEMO_V2_PROGRAM_ID, { limit: 5 }, "confirmed");
+  const rpcUrl = resolveRpcUrl(cluster, customRpcUrl);
+  const sigs = await rpcCall<Array<{ signature: string; slot: number }>>(
+    rpcUrl,
+    "getSignaturesForAddress",
+    [MEMO_V2_PROGRAM_ID, { limit: 5, commitment: "confirmed" }]
+  );
   return sigs.map((item) => ({
     signature: item.signature,
     slot: item.slot,
