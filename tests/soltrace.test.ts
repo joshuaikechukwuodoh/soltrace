@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { createApp } from "../src/app";
-import { decodeSolanaError } from "../src/solana/errors";
-import { parseExecutionLogs } from "../src/solana/logs";
-import { resolveRpcUrl } from "../src/solana/clusters";
+import { createApp } from "../src/app.js";
+import { analyzeComputeOptimization } from "../src/solana/advisor.js";
+import { decodeSolanaError } from "../src/solana/errors.js";
+import { computeAnchorDiscriminatorHex, parseAnchorIdl, SAMPLE_ANCHOR_IDL } from "../src/solana/idl.js";
+import { parseExecutionLogs } from "../src/solana/logs.js";
+import { resolveRpcUrl } from "../src/solana/clusters.js";
+import { base58Decode, base58Encode } from "../src/solana/wire.js";
 
 describe("parseExecutionLogs", () => {
   test("parses nested CPI calls and computes top-level CU without double counting", () => {
@@ -114,5 +117,72 @@ describe("HTTP routes", () => {
       body: JSON.stringify({ scenario: "not_a_real_scenario" }),
     });
     expect(res.status).toBe(400);
+  });
+
+  test("GET /api/idl/sample returns sample escrow IDL and discriminators", async () => {
+    const res = await app.request("/api/idl/sample");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      data: { sampleErrorCode: number; sampleInstructions: Array<{ name: string; discriminatorHex: string }> };
+    };
+    expect(body.data.sampleErrorCode).toBe(6002);
+    expect(body.data.sampleInstructions).toHaveLength(2);
+    expect(body.data.sampleInstructions[0]?.discriminatorHex).toHaveLength(16);
+  });
+
+  test("POST /api/idl/decode decodes custom Anchor error code 6002", async () => {
+    const res = await app.request("/api/idl/decode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idl: SAMPLE_ANCHOR_IDL, errorCode: "0x1772" }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      data: { matchedError: { code: number; name: string; msg: string } | null };
+    };
+    expect(body.data.matchedError?.code).toBe(6002);
+    expect(body.data.matchedError?.name).toBe("UnauthorizedSigner");
+  });
+});
+
+describe("SolTrace v2 wire codec, IDL, and CU advisor", () => {
+  test("base58 round-trips all-zero System Program pubkey cleanly", () => {
+    const systemId = "11111111111111111111111111111111";
+    const decoded = base58Decode(systemId);
+    expect(decoded).toHaveLength(32);
+    expect(base58Encode(decoded)).toBe(systemId);
+  });
+
+  test("computes deterministic 8-byte Anchor discriminators", () => {
+    const parsed = parseAnchorIdl(SAMPLE_ANCHOR_IDL);
+    const expected = computeAnchorDiscriminatorHex("initialize_escrow");
+    expect(parsed.instructionByDiscHex.get(expected)?.name).toBe("initialize_escrow");
+  });
+
+  test("recommends SetComputeUnitLimit when ComputeBudget is missing", () => {
+    const tips = analyzeComputeOptimization({
+      computeUnitsConsumed: 25_000,
+      version: "0",
+      status: "success",
+      instructions: [
+        {
+          index: 0,
+          programId: "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+          programName: "SPL Memo v2",
+          category: "spl",
+          parsedType: null,
+          parsedInfo: null,
+          accountCount: 1,
+        },
+      ],
+      trace: {
+        invocations: [],
+        programCompute: [],
+        totalComputeUnitsFromLogs: 25_000,
+        maxDepth: 1,
+        rawLogCount: 3,
+      },
+    });
+    expect(tips.some((t) => t.title.includes("Missing ComputeBudget"))).toBe(true);
   });
 });

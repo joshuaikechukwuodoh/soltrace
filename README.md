@@ -1,8 +1,10 @@
 # SolTrace
 
-**Pre-flight Solana transaction simulator, compute-unit profiler, and human-readable debugger that explains account diffs and program errors before you sign.**
+**Pre-flight Solana transaction simulator, compute-unit profiler, Anchor IDL decoder, and human-readable debugger that explains account diffs and program errors before you sign.**
 
-Built for **Superteam Vietnam — Build Station: Winter Challenge** (100% free to run on Solana Devnet with zero SOL required).
+**Live Demo:** https://soltrace-weld.vercel.app/
+
+Built for **Superteam Vietnam — Build Station: Winter Challenge** (100% free to run on Solana Devnet with zero SOL required, zero external Solana SDK dependencies).
 
 ## Features
 
@@ -10,6 +12,8 @@ Built for **Superteam Vietnam — Build Station: Winter Challenge** (100% free t
 - **On-Chain Signature Inspector:** Inspect any confirmed Devnet/Testnet/Mainnet-Beta signature (or fetch live Devnet signatures in one click) to view decoded instructions, SOL & SPL token balance diffs, and full execution traces.
 - **Pre-Flight Base64 Simulator:** Paste any unsigned or signed legacy/`v0` base64 Solana transaction to run `simulateTransaction` with optional automatic recent-blockhash replacement.
 - **Compute-Unit (CU) Profiler & Nested CPI Tree:** Parses Solana runtime logs into a nested Cross-Program Invocation (CPI) tree with per-program compute unit breakdowns.
+- **Anchor IDL Decoder (v2):** Paste any Anchor IDL JSON (v0.29 or v0.30+) to compute 8-byte SHA-256 instruction discriminators, match raw Base64 transactions, and decode custom `6000+` Anchor error codes with exact messages from the IDL.
+- **Compute-Unit (CU) Optimization Advisor (v2):** Automatically detects missing `SetComputeUnitLimit` instructions, calculates recommended CU headroom (`consumed × 1.15`), and flags Legacy-to-v0 ALT and CPI-depth optimizations.
 - **Plain-English Error Decoder:** Translates opaque Solana runtime errors (`AccountNotFound`, `InsufficientFundsForRent`, `ComputationalBudgetExceeded`, etc.), System Program, SPL Token, and Anchor framework error codes (`0x1`, `2006 ConstraintSeeds`, `3007 AccountNotInitialized`, `6000+`) into actionable fix suggestions.
 
 ## Quick Start

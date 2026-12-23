@@ -1,3 +1,4 @@
+import { analyzeComputeOptimization, OptimizationTip } from "./advisor.js";
 import { ClusterId, getExplorerTxUrl, resolveRpcUrl } from "./clusters.js";
 import { decodeSolanaError, ErrorDiagnosis } from "./errors.js";
 import { ParsedLogTrace, parseExecutionLogs } from "./logs.js";
@@ -63,6 +64,7 @@ export interface InspectResult {
   tokenDiffs: TokenBalanceDiff[];
   trace: ParsedLogTrace;
   errorDiagnosis: ErrorDiagnosis | null;
+  optimizations: OptimizationTip[];
   rawLogs: string[];
 }
 
@@ -75,6 +77,7 @@ export interface SimulateResult {
   instructions: DecodedInstruction[];
   trace: ParsedLogTrace;
   errorDiagnosis: ErrorDiagnosis | null;
+  optimizations: OptimizationTip[];
   rawLogs: string[];
   returnData: { programId: string; dataBase64: string } | null;
   base64Transaction?: string;
@@ -298,6 +301,17 @@ export async function inspectTransaction(
   const instructionPrograms = instructions.map((ix) => ix.programId);
   const errorDiagnosis = decodeSolanaError(tx.meta.err, rawLogs, instructionPrograms);
 
+  const status: "success" | "failed" = tx.meta.err ? "failed" : "success";
+  const version = tx.version === undefined ? "legacy" : String(tx.version);
+  const computeUnitsConsumed = tx.meta.computeUnitsConsumed ?? trace.totalComputeUnitsFromLogs;
+  const optimizations = analyzeComputeOptimization({
+    computeUnitsConsumed,
+    version,
+    instructions,
+    trace,
+    status,
+  });
+
   return {
     mode: "inspect",
     signature: trimmed,
@@ -305,16 +319,17 @@ export async function inspectTransaction(
     explorerUrl: getExplorerTxUrl(trimmed, cluster),
     slot: tx.slot,
     blockTime: tx.blockTime ? new Date(tx.blockTime * 1000).toISOString() : null,
-    version: tx.version === undefined ? "legacy" : String(tx.version),
-    status: tx.meta.err ? "failed" : "success",
+    version,
+    status,
     feeLamports: tx.meta.fee,
     feeSol: lamportsToSol(tx.meta.fee),
-    computeUnitsConsumed: tx.meta.computeUnitsConsumed ?? trace.totalComputeUnitsFromLogs,
+    computeUnitsConsumed,
     instructions,
     solDiffs,
     tokenDiffs,
     trace,
     errorDiagnosis,
+    optimizations,
     rawLogs,
   };
 }
@@ -372,15 +387,26 @@ export async function simulateBase64Transaction(
       }
     : null;
 
+  const status: "success" | "failed" = sim.value.err ? "failed" : "success";
+  const computeUnitsConsumed = sim.value.unitsConsumed ?? trace.totalComputeUnitsFromLogs;
+  const optimizations = analyzeComputeOptimization({
+    computeUnitsConsumed,
+    version: decoded.version,
+    instructions,
+    trace,
+    status,
+  });
+
   return {
     mode: "simulate",
     cluster,
     version: decoded.version,
-    status: sim.value.err ? "failed" : "success",
-    computeUnitsConsumed: sim.value.unitsConsumed ?? trace.totalComputeUnitsFromLogs,
+    status,
+    computeUnitsConsumed,
     instructions,
     trace,
     errorDiagnosis,
+    optimizations,
     rawLogs,
     returnData,
   };

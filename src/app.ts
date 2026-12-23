@@ -7,6 +7,13 @@ import {
   SandboxScenario,
   simulateBase64Transaction,
 } from "./solana/analyzer.js";
+import {
+  computeAnchorDiscriminatorHex,
+  matchIdlAgainstData,
+  parseAnchorIdl,
+  SAMPLE_ANCHOR_IDL,
+} from "./solana/idl.js";
+import { decodeWireTransaction } from "./solana/wire.js";
 import { APP_JS, INDEX_HTML, STYLES_CSS } from "./ui.js";
 
 function parseCluster(value: unknown): ClusterId {
@@ -23,7 +30,7 @@ export function createApp() {
     c.json({
       status: "ok",
       service: "soltrace",
-      version: "0.1.0",
+      version: "0.2.0",
       clusters: Object.values(CLUSTERS).map(({ id, label }) => ({ id, label })),
     })
   );
@@ -133,6 +140,89 @@ export function createApp() {
     } catch (err) {
       const message = err instanceof Error ? err.message : "Sandbox simulation failed.";
       return c.json({ error: { message } }, 502);
+    }
+  });
+
+  app.get("/api/idl/sample", (c) => {
+    const sampleInstructions = (SAMPLE_ANCHOR_IDL.instructions ?? []).map((ix) => ({
+      name: ix.name,
+      discriminatorHex: computeAnchorDiscriminatorHex(ix.name),
+      accounts: (ix.accounts ?? []).map((a) => a.name),
+    }));
+    return c.json({
+      data: {
+        idl: SAMPLE_ANCHOR_IDL,
+        sampleErrorCode: 6002,
+        sampleInstructions,
+      },
+    });
+  });
+
+  app.post("/api/idl/decode", async (c) => {
+    let body: Record<string, unknown>;
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ error: { message: "Invalid JSON request body." } }, 400);
+    }
+
+    if (!body.idl) {
+      return c.json({ error: { message: "Field `idl` (JSON object or string) is required." } }, 400);
+    }
+
+    try {
+      const parsedIdl = parseAnchorIdl(body.idl);
+      let ixDataList: Array<{ index: number; dataHex: string }> = [];
+
+      if (typeof body.transaction === "string" && body.transaction.trim()) {
+        const decoded = decodeWireTransaction(body.transaction);
+        ixDataList = decoded.instructions.map((ix, index) => ({
+          index,
+          dataHex: ix.dataHex,
+        }));
+      }
+
+      const rawErrCode = body.errorCode;
+      const customErrorCode =
+        typeof rawErrCode === "number"
+          ? rawErrCode
+          : typeof rawErrCode === "string" && rawErrCode.trim()
+            ? rawErrCode.trim().startsWith("0x")
+              ? parseInt(rawErrCode.trim(), 16)
+              : Number(rawErrCode.trim())
+            : undefined;
+
+      const report = matchIdlAgainstData(
+        parsedIdl,
+        ixDataList,
+        Number.isFinite(customErrorCode) ? customErrorCode : undefined
+      );
+
+      const allInstructions = Array.from(parsedIdl.instructionByDiscHex.entries()).map(
+        ([discriminatorHex, info]) => ({
+          name: info.name,
+          discriminatorHex,
+          accounts: info.accounts,
+        })
+      );
+
+      const allErrors = Array.from(parsedIdl.errorByCode.entries()).map(([code, info]) => ({
+        code,
+        hex: `0x${code.toString(16)}`,
+        name: info.name,
+        msg: info.msg,
+      }));
+
+      return c.json({
+        data: {
+          ...report,
+          allInstructions,
+          allErrors,
+        },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to decode Anchor IDL.";
+      return c.json({ error: { message } }, 400);
     }
   });
 

@@ -18,12 +18,15 @@ export function base58Encode(bytes: Uint8Array): string {
       carry = Math.floor(carry / 58);
     }
   }
-  let result = "";
+  let leadingZeros = 0;
   for (let i = 0; i < bytes.length && bytes[i] === 0; i++) {
-    result += "1";
+    leadingZeros++;
   }
-  for (let i = digits.length - 1; i >= 0; i--) {
-    result += BASE58_ALPHABET[digits[i]!]!;
+  let result = "1".repeat(leadingZeros);
+  if (leadingZeros < bytes.length) {
+    for (let i = digits.length - 1; i >= 0; i--) {
+      result += BASE58_ALPHABET[digits[i]!]!;
+    }
   }
   return result;
 }
@@ -99,6 +102,7 @@ function decodeCompactU16(bytes: Uint8Array, offset: number): { value: number; n
 export interface CompiledWireInstruction {
   programId: string;
   accountCount: number;
+  dataHex: string;
 }
 
 export interface DecodedWireTransaction {
@@ -163,12 +167,16 @@ export function decodeWireTransaction(base64Tx: string): DecodedWireTransaction 
     const accCount = decodeCompactU16(bytes, pos);
     pos = accCount.nextOffset + accCount.value;
     const dataLen = decodeCompactU16(bytes, pos);
-    pos = dataLen.nextOffset + dataLen.value;
+    const dataStart = dataLen.nextOffset;
+    const dataEnd = Math.min(bytes.length, dataStart + dataLen.value);
+    const dataHex = Buffer.from(bytes.subarray(dataStart, dataEnd)).toString("hex");
+    pos = dataEnd;
 
     const programId = accountKeys[programIdIndex] ?? `UnknownIndex(${programIdIndex})`;
     instructions.push({
       programId,
       accountCount: accCount.value,
+      dataHex,
     });
   }
 

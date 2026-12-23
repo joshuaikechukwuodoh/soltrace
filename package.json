@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "bun --watch --port 3005 src/index.ts",
     "start": "bun --port 3005 src/index.ts",
+    "build:vercel": "bun build src/vercel-entry.ts --target=node --format=esm --outfile=api/index.mjs",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },

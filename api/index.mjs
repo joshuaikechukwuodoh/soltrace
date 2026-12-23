@@ -1546,6 +1546,60 @@ function getExplorerTxUrl(signature, cluster) {
   return `https://explorer.solana.com/tx/${encodeURIComponent(signature)}${CLUSTERS[cluster].explorerParam}`;
 }
 
+// src/solana/advisor.ts
+var COMPUTE_BUDGET_ID = "ComputeBudget111111111111111111111111111111";
+function analyzeComputeOptimization(params) {
+  const tips = [];
+  const { computeUnitsConsumed, version, instructions, trace, status } = params;
+  const hasComputeBudget = instructions.some((ix) => ix.programId === COMPUTE_BUDGET_ID);
+  const recommendedCu = Math.max(5000, Math.ceil(computeUnitsConsumed * 1.15));
+  if (status === "success" && computeUnitsConsumed > 0) {
+    if (!hasComputeBudget && computeUnitsConsumed < 150000) {
+      const savedBudget = 200000 - recommendedCu;
+      tips.push({
+        severity: "warn",
+        title: `Missing ComputeBudget Limit (Over-Allocating ~${savedBudget.toLocaleString()} CU)`,
+        detail: `Without SetComputeUnitLimit, Solana reserves the default 200,000 CU per instruction. Setting ComputeBudgetProgram.setComputeUnitLimit({ units: ${recommendedCu.toLocaleString()} }) improves block-packing priority and lowers priority-fee costs.`
+      });
+    } else if (hasComputeBudget) {
+      tips.push({
+        severity: "good",
+        title: "ComputeBudget Program Configured",
+        detail: `Transaction explicitly manages compute budget. Consumed ${computeUnitsConsumed.toLocaleString()} CU; safe 15% headroom target is ${recommendedCu.toLocaleString()} CU.`
+      });
+    }
+    if (computeUnitsConsumed > 140000) {
+      tips.push({
+        severity: "warn",
+        title: "High Compute-Unit Consumption (>70% of Default 200k Limit)",
+        detail: "Consider requesting a higher CU limit (up to 1,400,000 CU) or reducing inner CPI calls / serialization loops to prevent ComputationalBudgetExceeded under worst-case inputs."
+      });
+    }
+  }
+  if (version === "legacy" && instructions.length >= 4) {
+    tips.push({
+      severity: "info",
+      title: "Upgrade Candidate: Legacy Transaction → Versioned (v0)",
+      detail: "This transaction uses the legacy format. Migrating to VersionedTransaction (v0) unlocks Address Lookup Tables (ALTs), shrinking transaction byte size and supporting more accounts."
+    });
+  }
+  if (trace.maxDepth >= 3) {
+    tips.push({
+      severity: "info",
+      title: `Deep CPI Nesting Detected (Depth ${trace.maxDepth} of 4 Max)`,
+      detail: "Solana enforces a strict maximum CPI call depth of 4. Keep an eye on nested token/AMM invocations to avoid CallDepth failures."
+    });
+  }
+  if (tips.length === 0) {
+    tips.push({
+      severity: "good",
+      title: "Execution Profile Looks Lean",
+      detail: `Low CPI depth (${trace.maxDepth}) and clean instruction footprint (${instructions.length} instruction(s)).`
+    });
+  }
+  return tips;
+}
+
 // src/solana/programs.ts
 var KNOWN_PROGRAMS = {
   "11111111111111111111111111111111": { name: "System Program", category: "native" },
@@ -2066,12 +2120,15 @@ function base58Encode(bytes) {
       carry = Math.floor(carry / 58);
     }
   }
-  let result = "";
+  let leadingZeros = 0;
   for (let i = 0;i < bytes.length && bytes[i] === 0; i++) {
-    result += "1";
+    leadingZeros++;
   }
-  for (let i = digits.length - 1;i >= 0; i--) {
-    result += BASE58_ALPHABET[digits[i]];
+  let result = "1".repeat(leadingZeros);
+  if (leadingZeros < bytes.length) {
+    for (let i = digits.length - 1;i >= 0; i--) {
+      result += BASE58_ALPHABET[digits[i]];
+    }
   }
   return result;
 }
@@ -2189,11 +2246,15 @@ function decodeWireTransaction(base64Tx) {
     const accCount = decodeCompactU16(bytes, pos);
     pos = accCount.nextOffset + accCount.value;
     const dataLen = decodeCompactU16(bytes, pos);
-    pos = dataLen.nextOffset + dataLen.value;
+    const dataStart = dataLen.nextOffset;
+    const dataEnd = Math.min(bytes.length, dataStart + dataLen.value);
+    const dataHex = Buffer.from(bytes.subarray(dataStart, dataEnd)).toString("hex");
+    pos = dataEnd;
     const programId = accountKeys[programIdIndex] ?? `UnknownIndex(${programIdIndex})`;
     instructions.push({
       programId,
-      accountCount: accCount.value
+      accountCount: accCount.value,
+      dataHex
     });
   }
   return { version, accountKeys, instructions };
@@ -2425,6 +2486,16 @@ async function inspectTransaction(signature, cluster, customRpcUrl) {
   const trace = parseExecutionLogs(rawLogs);
   const instructionPrograms = instructions.map((ix) => ix.programId);
   const errorDiagnosis = decodeSolanaError(tx.meta.err, rawLogs, instructionPrograms);
+  const status = tx.meta.err ? "failed" : "success";
+  const version = tx.version === undefined ? "legacy" : String(tx.version);
+  const computeUnitsConsumed = tx.meta.computeUnitsConsumed ?? trace.totalComputeUnitsFromLogs;
+  const optimizations = analyzeComputeOptimization({
+    computeUnitsConsumed,
+    version,
+    instructions,
+    trace,
+    status
+  });
   return {
     mode: "inspect",
     signature: trimmed,
@@ -2432,16 +2503,17 @@ async function inspectTransaction(signature, cluster, customRpcUrl) {
     explorerUrl: getExplorerTxUrl(trimmed, cluster),
     slot: tx.slot,
     blockTime: tx.blockTime ? new Date(tx.blockTime * 1000).toISOString() : null,
-    version: tx.version === undefined ? "legacy" : String(tx.version),
-    status: tx.meta.err ? "failed" : "success",
+    version,
+    status,
     feeLamports: tx.meta.fee,
     feeSol: lamportsToSol(tx.meta.fee),
-    computeUnitsConsumed: tx.meta.computeUnitsConsumed ?? trace.totalComputeUnitsFromLogs,
+    computeUnitsConsumed,
     instructions,
     solDiffs,
     tokenDiffs,
     trace,
     errorDiagnosis,
+    optimizations,
     rawLogs
   };
 }
@@ -2478,15 +2550,25 @@ async function simulateBase64Transaction(base64Tx, cluster, customRpcUrl, replac
     programId: sim.value.returnData.programId,
     dataBase64: sim.value.returnData.data[0] ?? ""
   } : null;
+  const status = sim.value.err ? "failed" : "success";
+  const computeUnitsConsumed = sim.value.unitsConsumed ?? trace.totalComputeUnitsFromLogs;
+  const optimizations = analyzeComputeOptimization({
+    computeUnitsConsumed,
+    version: decoded.version,
+    instructions,
+    trace,
+    status
+  });
   return {
     mode: "simulate",
     cluster,
     version: decoded.version,
-    status: sim.value.err ? "failed" : "success",
-    computeUnitsConsumed: sim.value.unitsConsumed ?? trace.totalComputeUnitsFromLogs,
+    status,
+    computeUnitsConsumed,
     instructions,
     trace,
     errorDiagnosis,
+    optimizations,
     rawLogs,
     returnData
   };
@@ -2591,6 +2673,114 @@ async function fetchLiveSamples(cluster, customRpcUrl) {
   }));
 }
 
+// src/solana/idl.ts
+import { createHash } from "node:crypto";
+function toSnakeCase(name) {
+  return name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/[-\s]+/g, "_").toLowerCase();
+}
+function computeAnchorDiscriminatorHex(instructionName) {
+  const snake = toSnakeCase(instructionName);
+  const hash = createHash("sha256").update(`global:${snake}`).digest();
+  return Buffer.from(hash.subarray(0, 8)).toString("hex");
+}
+function parseAnchorIdl(raw) {
+  let obj;
+  if (typeof raw === "string") {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      throw new Error("Invalid Anchor IDL JSON: could not parse JSON.");
+    }
+  } else if (raw && typeof raw === "object") {
+    obj = raw;
+  } else {
+    throw new Error("Anchor IDL must be a JSON object or JSON string.");
+  }
+  const programName = obj.metadata?.name || obj.name || "Anchor Program";
+  const instructionByDiscHex = new Map;
+  for (const ix of obj.instructions ?? []) {
+    if (!ix || typeof ix.name !== "string")
+      continue;
+    const discHex = Array.isArray(ix.discriminator) && ix.discriminator.length === 8 ? Buffer.from(ix.discriminator).toString("hex") : computeAnchorDiscriminatorHex(ix.name);
+    instructionByDiscHex.set(discHex, {
+      name: ix.name,
+      accounts: (ix.accounts ?? []).map((a) => a.name).filter(Boolean)
+    });
+  }
+  const errorByCode = new Map;
+  for (const err of obj.errors ?? []) {
+    if (!err || typeof err.code !== "number" || typeof err.name !== "string")
+      continue;
+    errorByCode.set(err.code, {
+      name: err.name,
+      msg: err.msg || `Custom Anchor error ${err.name} (${err.code}).`
+    });
+  }
+  return {
+    programName,
+    programAddress: typeof obj.address === "string" ? obj.address : undefined,
+    instructionByDiscHex,
+    errorByCode,
+    instructionCount: instructionByDiscHex.size,
+    errorCount: errorByCode.size
+  };
+}
+function matchIdlAgainstData(idl, instructionDataHexList, customErrorCode) {
+  const matchedInstructions = [];
+  for (const item of instructionDataHexList) {
+    if (item.dataHex.length < 16)
+      continue;
+    const discHex = item.dataHex.slice(0, 16).toLowerCase();
+    const match = idl.instructionByDiscHex.get(discHex);
+    if (match) {
+      matchedInstructions.push({
+        instructionIndex: item.index,
+        anchorName: match.name,
+        discriminatorHex: discHex,
+        expectedAccounts: match.accounts
+      });
+    }
+  }
+  let matchedError = null;
+  if (typeof customErrorCode === "number") {
+    const err = idl.errorByCode.get(customErrorCode);
+    if (err) {
+      matchedError = {
+        code: customErrorCode,
+        name: err.name,
+        msg: err.msg
+      };
+    }
+  }
+  return {
+    programName: idl.programName,
+    programAddress: idl.programAddress,
+    instructionCount: idl.instructionCount,
+    errorCount: idl.errorCount,
+    matchedInstructions,
+    matchedError
+  };
+}
+var SAMPLE_ANCHOR_IDL = {
+  address: "Escrow1111111111111111111111111111111111111",
+  metadata: { name: "soltrace_escrow_demo", version: "0.1.0" },
+  instructions: [
+    {
+      name: "initialize_escrow",
+      accounts: [{ name: "maker" }, { name: "escrow_pda" }, { name: "mint_a" }, { name: "system_program" }]
+    },
+    {
+      name: "release_funds",
+      accounts: [{ name: "maker" }, { name: "taker" }, { name: "escrow_pda" }, { name: "token_program" }]
+    }
+  ],
+  errors: [
+    { code: 6000, name: "EscrowAlreadyFunded", msg: "This escrow vault has already been funded." },
+    { code: 6001, name: "DeadlineExpired", msg: "The escrow release deadline has already passed." },
+    { code: 6002, name: "UnauthorizedSigner", msg: "Only the designated maker or arbiter can release funds." }
+  ]
+};
+
 // src/ui.ts
 var INDEX_HTML = `<!doctype html>
 <html lang="en">
@@ -2635,6 +2825,9 @@ var INDEX_HTML = `<!doctype html>
           </button>
           <button class="tab" data-tab="inspect" role="tab">Inspect Signature</button>
           <button class="tab" data-tab="simulate" role="tab">Pre-Flight Simulate (Base64)</button>
+          <button class="tab" data-tab="idl" role="tab">
+            Anchor IDL Decoder <span class="badge">v2</span>
+          </button>
         </nav>
 
         <!-- TAB 1: SANDBOX -->
@@ -2737,6 +2930,43 @@ var INDEX_HTML = `<!doctype html>
           </form>
         </section>
 
+        <!-- TAB 4: ANCHOR IDL DECODER -->
+        <section id="panel-idl" class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Anchor IDL Decoder (v0.29 &amp; v0.30+)</h2>
+              <p class="muted">
+                Paste any Anchor IDL JSON to compute 8-byte SHA-256 instruction discriminators, match raw Base64 transactions, and decode custom <code>6000+</code> error codes.
+              </p>
+            </div>
+            <button id="loadSampleIdlBtn" class="btn btn-ghost">Load Sample Escrow IDL</button>
+          </div>
+
+          <form id="idlForm" class="stack">
+            <textarea
+              id="idlJsonInput"
+              rows="6"
+              placeholder='Paste Anchor IDL JSON here (e.g. { "metadata": { "name": "..." }, "instructions": [...], "errors": [...] })'
+              required
+            ></textarea>
+            <div class="input-row">
+              <input
+                id="idlErrorCodeInput"
+                type="text"
+                placeholder="Optional custom error code (e.g. 6002 or 0x1772)"
+              />
+              <input
+                id="idlTxInput"
+                type="text"
+                placeholder="Optional Base64 tx to match 8-byte instruction discriminators"
+              />
+              <button type="submit" class="btn btn-primary">Decode Anchor IDL</button>
+            </div>
+          </form>
+
+          <div id="idlResultBox" class="stack hidden" style="margin-top:16px;"></div>
+        </section>
+
         <!-- LOADING / ERROR BANNER -->
         <div id="statusBanner" class="status-banner hidden"></div>
 
@@ -2755,6 +2985,15 @@ var INDEX_HTML = `<!doctype html>
 
           <!-- ERROR DIAGNOSIS -->
           <div id="diagnosisCard" class="diagnosis-card hidden"></div>
+
+          <!-- COMPUTE-UNIT OPTIMIZATION ADVISOR -->
+          <div id="advisorCard" class="card hidden">
+            <div class="card-header">
+              <h3>Compute-Unit (CU) Optimization Advisor</h3>
+              <span class="badge">v2</span>
+            </div>
+            <div id="advisorBody" class="stack"></div>
+          </div>
 
           <!-- GENERATED BASE64 (SANDBOX) -->
           <div id="sandboxPayloadCard" class="card hidden">
@@ -3456,6 +3695,34 @@ textarea:focus {
   max-height: 110px;
 }
 
+.advisor-item {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 13px;
+}
+
+.advisor-item.warn {
+  border-left: 3px solid var(--accent-2);
+  background: #fffbeb;
+}
+
+.advisor-item.good {
+  border-left: 3px solid var(--ok);
+  background: #f0fdf4;
+}
+
+.advisor-item.info {
+  border-left: 3px solid #2563eb;
+  background: #eff6ff;
+}
+
+.advisor-title {
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
 .footer {
   margin-top: 32px;
   padding-top: 16px;
@@ -3630,6 +3897,126 @@ document.getElementById("simulateForm").addEventListener("submit", async (e) => 
   }
 });
 
+// Load Sample Anchor IDL
+document.getElementById("loadSampleIdlBtn").addEventListener("click", async () => {
+  showStatus("Loading sample Anchor Escrow IDL...");
+  try {
+    const res = await fetch("/api/idl/sample");
+    const json = await res.json();
+    if (!res.ok) throw new Error(json?.error?.message || "Could not load sample IDL");
+    hideStatus();
+    document.getElementById("idlJsonInput").value = JSON.stringify(json.data.idl, null, 2);
+    document.getElementById("idlErrorCodeInput").value = String(json.data.sampleErrorCode);
+    document.getElementById("idlForm").dispatchEvent(new Event("submit"));
+  } catch (err) {
+    showStatus(err.message, true);
+  }
+});
+
+// Decode Anchor IDL form
+document.getElementById("idlForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const idl = document.getElementById("idlJsonInput").value.trim();
+  const errorCode = document.getElementById("idlErrorCodeInput").value.trim() || undefined;
+  const transaction = document.getElementById("idlTxInput").value.trim() || undefined;
+  if (!idl) return;
+
+  showStatus("Decoding Anchor IDL discriminators & custom error codes...");
+  try {
+    const data = await postJson("/api/idl/decode", { idl, errorCode, transaction });
+    hideStatus();
+    const box = document.getElementById("idlResultBox");
+    let html = "";
+
+    if (data.matchedError) {
+      html += \`
+        <div class="diagnosis-card">
+          <h3>Matched Custom Anchor Error: \${escapeHtml(data.matchedError.name)} (\${data.matchedError.code})</h3>
+          <div class="mono muted">Program: \${escapeHtml(data.programName)} · Hex: 0x\${data.matchedError.code.toString(16)}</div>
+          <p>\${escapeHtml(data.matchedError.msg)}</p>
+        </div>\`;
+    }
+
+    if (data.matchedInstructions && data.matchedInstructions.length) {
+      html += \`
+        <div class="card">
+          <div class="card-header"><h3>Matched Transaction Instructions</h3></div>
+          \${data.matchedInstructions
+            .map(
+              (m) => \`
+            <div class="ix-item">
+              <div class="ix-top">
+                <strong>Instruction #\${m.instructionIndex + 1} · \${escapeHtml(m.anchorName)}</strong>
+                <span class="mono muted">disc: 0x\${escapeHtml(m.discriminatorHex)}</span>
+              </div>
+              <div class="muted small">Accounts: \${escapeHtml(m.expectedAccounts.join(", ") || "none")}</div>
+            </div>\`
+            )
+            .join("")}
+        </div>\`;
+    }
+
+    html += \`
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <h3>Instruction Discriminators (\${escapeHtml(data.programName)})</h3>
+            <span class="muted small">\${data.instructionCount} instruction(s)</span>
+          </div>
+          \${
+            (data.allInstructions || []).length
+              ? \`<table class="diff-table">
+                  <thead><tr><th>Instruction</th><th>8-Byte Discriminator (Hex)</th><th>Accounts</th></tr></thead>
+                  <tbody>
+                    \${data.allInstructions
+                      .map(
+                        (ix) => \`
+                      <tr>
+                        <td><strong>\${escapeHtml(ix.name)}</strong></td>
+                        <td class="mono">0x\${escapeHtml(ix.discriminatorHex)}</td>
+                        <td class="muted small">\${escapeHtml(ix.accounts.join(", ") || "—")}</td>
+                      </tr>\`
+                      )
+                      .join("")}
+                  </tbody>
+                </table>\`
+              : \`<p class="muted">No instructions defined in IDL.</p>\`
+          }
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Custom Error Catalog</h3>
+            <span class="muted small">\${data.errorCount} error(s)</span>
+          </div>
+          \${
+            (data.allErrors || []).length
+              ? \`<table class="diff-table">
+                  <thead><tr><th>Code</th><th>Name</th><th>Message</th></tr></thead>
+                  <tbody>
+                    \${data.allErrors
+                      .map(
+                        (er) => \`
+                      <tr>
+                        <td class="mono">\${er.code} (\${escapeHtml(er.hex)})</td>
+                        <td><strong>\${escapeHtml(er.name)}</strong></td>
+                        <td class="muted small">\${escapeHtml(er.msg)}</td>
+                      </tr>\`
+                      )
+                      .join("")}
+                  </tbody>
+                </table>\`
+              : \`<p class="muted">No custom errors defined in IDL.</p>\`
+          }
+        </div>
+      </div>\`;
+
+    box.innerHTML = html;
+    box.classList.remove("hidden");
+  } catch (err) {
+    showStatus(err.message, true);
+  }
+});
+
 // Copy generated sandbox tx into Simulator tab
 document.getElementById("loadIntoSimBtn").addEventListener("click", () => {
   if (!lastSandboxBase64) return;
@@ -3748,6 +4135,24 @@ function renderResult(data) {
     diagEl.classList.remove("hidden");
   } else {
     diagEl.classList.add("hidden");
+  }
+
+  // CU Optimization Advisor
+  const advisorCard = document.getElementById("advisorCard");
+  const tips = data.optimizations || [];
+  if (tips.length) {
+    document.getElementById("advisorBody").innerHTML = tips
+      .map(
+        (t) => \`
+        <div class="advisor-item \${escapeHtml(t.severity)}">
+          <div class="advisor-title">\${escapeHtml(t.title)}</div>
+          <div class="muted">\${escapeHtml(t.detail)}</div>
+        </div>\`
+      )
+      .join("");
+    advisorCard.classList.remove("hidden");
+  } else {
+    advisorCard.classList.add("hidden");
   }
 
   // Sandbox base64 box
@@ -3895,7 +4300,7 @@ function createApp() {
   app.get("/api/health", (c) => c.json({
     status: "ok",
     service: "soltrace",
-    version: "0.1.0",
+    version: "0.2.0",
     clusters: Object.values(CLUSTERS).map(({ id, label }) => ({ id, label }))
   }));
   app.get("/api/samples", async (c) => {
@@ -3975,6 +4380,66 @@ function createApp() {
     } catch (err) {
       const message = err instanceof Error ? err.message : "Sandbox simulation failed.";
       return c.json({ error: { message } }, 502);
+    }
+  });
+  app.get("/api/idl/sample", (c) => {
+    const sampleInstructions = (SAMPLE_ANCHOR_IDL.instructions ?? []).map((ix) => ({
+      name: ix.name,
+      discriminatorHex: computeAnchorDiscriminatorHex(ix.name),
+      accounts: (ix.accounts ?? []).map((a) => a.name)
+    }));
+    return c.json({
+      data: {
+        idl: SAMPLE_ANCHOR_IDL,
+        sampleErrorCode: 6002,
+        sampleInstructions
+      }
+    });
+  });
+  app.post("/api/idl/decode", async (c) => {
+    let body;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: { message: "Invalid JSON request body." } }, 400);
+    }
+    if (!body.idl) {
+      return c.json({ error: { message: "Field `idl` (JSON object or string) is required." } }, 400);
+    }
+    try {
+      const parsedIdl = parseAnchorIdl(body.idl);
+      let ixDataList = [];
+      if (typeof body.transaction === "string" && body.transaction.trim()) {
+        const decoded = decodeWireTransaction(body.transaction);
+        ixDataList = decoded.instructions.map((ix, index) => ({
+          index,
+          dataHex: ix.dataHex
+        }));
+      }
+      const rawErrCode = body.errorCode;
+      const customErrorCode = typeof rawErrCode === "number" ? rawErrCode : typeof rawErrCode === "string" && rawErrCode.trim() ? rawErrCode.trim().startsWith("0x") ? parseInt(rawErrCode.trim(), 16) : Number(rawErrCode.trim()) : undefined;
+      const report = matchIdlAgainstData(parsedIdl, ixDataList, Number.isFinite(customErrorCode) ? customErrorCode : undefined);
+      const allInstructions = Array.from(parsedIdl.instructionByDiscHex.entries()).map(([discriminatorHex, info]) => ({
+        name: info.name,
+        discriminatorHex,
+        accounts: info.accounts
+      }));
+      const allErrors = Array.from(parsedIdl.errorByCode.entries()).map(([code, info]) => ({
+        code,
+        hex: `0x${code.toString(16)}`,
+        name: info.name,
+        msg: info.msg
+      }));
+      return c.json({
+        data: {
+          ...report,
+          allInstructions,
+          allErrors
+        }
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to decode Anchor IDL.";
+      return c.json({ error: { message } }, 400);
     }
   });
   app.get("/", (c) => c.html(INDEX_HTML));

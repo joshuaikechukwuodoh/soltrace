@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SolTrace — Solana Pre-Flight Simulator &amp; CU Debugger</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark">ST</div>
+          <div>
+            <h1>SolTrace</h1>
+            <p class="subtitle">Pre-flight Solana Transaction Simulator, CU Profiler &amp; Error Debugger</p>
+          </div>
+        </div>
+        <div class="cluster-controls">
+          <label class="field-inline">
+            <span>Cluster</span>
+            <select id="clusterSelect">
+              <option value="devnet" selected>Solana Devnet (Free)</option>
+              <option value="testnet">Solana Testnet</option>
+              <option value="mainnet-beta">Mainnet-Beta (Read-Only)</option>
+            </select>
+          </label>
+          <input
+            id="customRpcInput"
+            type="url"
+            placeholder="Optional custom https:// RPC URL"
+            aria-label="Optional custom RPC URL"
+          />
+        </div>
+      </header>
+
+      <main class="main-content">
+        <nav class="tabs" role="tablist">
+          <button class="tab active" data-tab="sandbox" role="tab">
+            Live Devnet Sandbox <span class="badge">$0 Free</span>
+          </button>
+          <button class="tab" data-tab="inspect" role="tab">Inspect Signature</button>
+          <button class="tab" data-tab="simulate" role="tab">Pre-Flight Simulate (Base64)</button>
+          <button class="tab" data-tab="idl" role="tab">
+            Anchor IDL Decoder <span class="badge">v2</span>
+          </button>
+        </nav>
+
+        <!-- TAB 1: SANDBOX -->
+        <section id="panel-sandbox" class="panel active">
+          <div class="panel-header">
+            <div>
+              <h2>Zero-Cost Live Solana Devnet Sandbox</h2>
+              <p class="muted">
+                Build a real VersionedTransaction (v0) and pre-flight simulate it against live Solana Devnet RPC — no wallet or SOL required.
+              </p>
+            </div>
+          </div>
+
+          <div class="sandbox-grid">
+            <article class="scenario-card">
+              <div class="scenario-tag tag-ok">Success Trace</div>
+              <h3>ComputeBudget + SPL Memo v2</h3>
+              <p class="muted">
+                Sets a 40,000 CU limit + priority fee and executes a live Memo v2 instruction on Devnet. Great for inspecting CU profiling and logs.
+              </p>
+              <button class="btn btn-primary" data-scenario="memo_and_compute_budget">
+                Run Live Devnet Simulation
+              </button>
+            </article>
+
+            <article class="scenario-card">
+              <div class="scenario-tag tag-err">Program Error</div>
+              <h3>System Transfer Overflow (0x1)</h3>
+              <p class="muted">
+                Simulates a 999,999,999 SOL transfer to trigger a real System Program custom error and showcase plain-English diagnosis.
+              </p>
+              <button class="btn btn-secondary" data-scenario="insufficient_sol_error">
+                Trigger &amp; Diagnose Error
+              </button>
+            </article>
+
+            <article class="scenario-card">
+              <div class="scenario-tag tag-warn">Runtime Error</div>
+              <h3>Unfunded Fee Payer</h3>
+              <p class="muted">
+                Generates a brand-new 0 SOL keypair and simulates a Memo tx to trigger a live <code>AccountNotFound</code> runtime rejection.
+              </p>
+              <button class="btn btn-secondary" data-scenario="unfunded_fee_payer">
+                Test Unfunded Payer
+              </button>
+            </article>
+          </div>
+        </section>
+
+        <!-- TAB 2: INSPECT SIGNATURE -->
+        <section id="panel-inspect" class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Inspect On-Chain Transaction</h2>
+              <p class="muted">
+                Paste any confirmed Solana transaction signature to decode instructions, CPI call depth, CU usage, and SOL / SPL token balance diffs.
+              </p>
+            </div>
+            <button id="loadSamplesBtn" class="btn btn-ghost">Fetch Live Signatures</button>
+          </div>
+
+          <form id="inspectForm" class="input-row">
+            <input
+              id="signatureInput"
+              type="text"
+              placeholder="Paste Solana transaction signature (e.g. 5xK9...)"
+              required
+            />
+            <button type="submit" class="btn btn-primary">Inspect Transaction</button>
+          </form>
+
+          <div id="samplesBar" class="samples-bar hidden"></div>
+        </section>
+
+        <!-- TAB 3: PRE-FLIGHT SIMULATE -->
+        <section id="panel-simulate" class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Pre-Flight Base64 Transaction Simulator</h2>
+              <p class="muted">
+                Simulate unsigned or signed legacy / v0 base64 transactions via <code>simulateTransaction</code> before users sign or spend fees.
+              </p>
+            </div>
+          </div>
+
+          <form id="simulateForm" class="stack">
+            <textarea
+              id="base64Input"
+              rows="4"
+              placeholder="Paste base64-encoded Solana transaction bytes..."
+              required
+            ></textarea>
+            <div class="form-footer">
+              <label class="checkbox-label">
+                <input id="replaceBlockhashCheck" type="checkbox" checked />
+                <span>Replace recent blockhash automatically (allows simulating expired/unsigned txs)</span>
+              </label>
+              <button type="submit" class="btn btn-primary">Run Pre-Flight Simulation</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- TAB 4: ANCHOR IDL DECODER -->
+        <section id="panel-idl" class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Anchor IDL Decoder (v0.29 &amp; v0.30+)</h2>
+              <p class="muted">
+                Paste any Anchor IDL JSON to compute 8-byte SHA-256 instruction discriminators, match raw Base64 transactions, and decode custom <code>6000+</code> error codes.
+              </p>
+            </div>
+            <button id="loadSampleIdlBtn" class="btn btn-ghost">Load Sample Escrow IDL</button>
+          </div>
+
+          <form id="idlForm" class="stack">
+            <textarea
+              id="idlJsonInput"
+              rows="6"
+              placeholder='Paste Anchor IDL JSON here (e.g. { "metadata": { "name": "..." }, "instructions": [...], "errors": [...] })'
+              required
+            ></textarea>
+            <div class="input-row">
+              <input
+                id="idlErrorCodeInput"
+                type="text"
+                placeholder="Optional custom error code (e.g. 6002 or 0x1772)"
+              />
+              <input
+                id="idlTxInput"
+                type="text"
+                placeholder="Optional Base64 tx to match 8-byte instruction discriminators"
+              />
+              <button type="submit" class="btn btn-primary">Decode Anchor IDL</button>
+            </div>
+          </form>
+
+          <div id="idlResultBox" class="stack hidden" style="margin-top:16px;"></div>
+        </section>
+
+        <!-- LOADING / ERROR BANNER -->
+        <div id="statusBanner" class="status-banner hidden"></div>
+
+        <!-- RESULTS DASHBOARD -->
+        <section id="resultsSection" class="results hidden">
+          <div class="results-header">
+            <div>
+              <span id="resultModeBadge" class="badge"></span>
+              <h2 id="resultTitle">Transaction Analysis</h2>
+            </div>
+            <div id="resultActions" class="result-actions"></div>
+          </div>
+
+          <!-- KPI CARDS -->
+          <div id="kpiGrid" class="kpi-grid"></div>
+
+          <!-- ERROR DIAGNOSIS -->
+          <div id="diagnosisCard" class="diagnosis-card hidden"></div>
+
+          <!-- COMPUTE-UNIT OPTIMIZATION ADVISOR -->
+          <div id="advisorCard" class="card hidden">
+            <div class="card-header">
+              <h3>Compute-Unit (CU) Optimization Advisor</h3>
+              <span class="badge">v2</span>
+            </div>
+            <div id="advisorBody" class="stack"></div>
+          </div>
+
+          <!-- GENERATED BASE64 (SANDBOX) -->
+          <div id="sandboxPayloadCard" class="card hidden">
+            <div class="card-header">
+              <h3>Generated VersionedTransaction (Base64)</h3>
+              <button id="loadIntoSimBtn" class="btn btn-ghost btn-sm">Open in Pre-Flight Simulator</button>
+            </div>
+            <pre id="sandboxBase64Pre" class="code-box compact"></pre>
+          </div>
+
+          <div class="two-col">
+            <!-- COMPUTE UNIT PROFILER -->
+            <div class="card">
+              <div class="card-header">
+                <h3>Compute-Unit (CU) Profiler</h3>
+                <span id="cuBudgetLabel" class="muted small"></span>
+              </div>
+              <div id="cuProfilerBody"></div>
+            </div>
+
+            <!-- DECODED INSTRUCTIONS -->
+            <div class="card">
+              <div class="card-header">
+                <h3>Top-Level Instructions</h3>
+                <span id="ixCountLabel" class="muted small"></span>
+              </div>
+              <div id="instructionsBody"></div>
+            </div>
+          </div>
+
+          <!-- BALANCE DIFFS (INSPECT MODE) -->
+          <div id="diffsCard" class="card hidden">
+            <div class="card-header">
+              <h3>SOL &amp; SPL Token Balance Diffs</h3>
+            </div>
+            <div id="diffsBody"></div>
+          </div>
+
+          <!-- CPI EXECUTION TREE -->
+          <div class="card">
+            <div class="card-header">
+              <h3>CPI Execution Trace</h3>
+              <span id="traceMetaLabel" class="muted small"></span>
+            </div>
+            <div id="cpiTreeBody"></div>
+          </div>
+
+          <!-- RAW LOGS -->
+          <details class="card">
+            <summary class="card-header clickable">
+              <h3>Raw Solana Runtime Logs</h3>
+              <span id="rawLogCountLabel" class="muted small"></span>
+            </summary>
+            <pre id="rawLogsPre" class="code-box"></pre>
+          </details>
+        </section>
+      </main>
+
+      <footer class="footer">
+        <span>Built for Superteam Vietnam Build Station: Winter Challenge · 100% Free Public Solana RPCs</span>
+        <a href="https://github.com/joshuaikechukwuodoh/soltrace" target="_blank" rel="noreferrer">GitHub</a>
+      </footer>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
