@@ -14,6 +14,7 @@ import {
   SAMPLE_ANCHOR_IDL,
 } from "./solana/idl.js";
 import { decodeWireTransaction } from "./solana/wire.js";
+import { guardDemo, guardTransaction } from "./solana/guard.js";
 import { APP_JS, INDEX_HTML, STYLES_CSS } from "./ui.js";
 
 function parseCluster(value: unknown): ClusterId {
@@ -30,10 +31,27 @@ export function createApp() {
     c.json({
       status: "ok",
       service: "soltrace",
-      version: "0.2.0",
+      version: "0.3.0",
       clusters: Object.values(CLUSTERS).map(({ id, label }) => ({ id, label })),
     })
   );
+
+  app.post("/api/guard", async (c) => {
+    try {
+      const body = await c.req.json();
+      if (!body || typeof body.transaction !== "string") throw new Error("Field `transaction` (base64) is required.");
+      if (body.maxTransferSol !== undefined && typeof body.maxTransferSol !== "string") throw new Error("Field `maxTransferSol` must be a decimal string.");
+      return c.json({data:guardTransaction(body.transaction,body.maxTransferSol)});
+    } catch (error) {
+      return c.json({error:{message:error instanceof Error ? error.message : "Unable to check transaction."}},400);
+    }
+  });
+
+  app.get("/api/guard/demo/:scenario", (c) => {
+    const scenario = c.req.param("scenario");
+    if (scenario !== "memo" && scenario !== "transfer" && scenario !== "approval") return c.json({error:{message:"Unknown demo."}},400);
+    return c.json({data:{transaction:guardDemo(scenario)}});
+  });
 
   app.get("/api/samples", async (c) => {
     const cluster = parseCluster(c.req.query("cluster"));

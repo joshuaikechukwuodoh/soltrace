@@ -38,3 +38,13 @@ Open `http://localhost:3005` in your browser.
 - `POST /api/inspect` — `{ signature, cluster, rpcUrl? }`
 - `POST /api/simulate` — `{ transaction, cluster, rpcUrl?, replaceRecentBlockhash? }`
 - `POST /api/sandbox` — `{ scenario: "memo_and_compute_budget" | "insufficient_sol_error" | "unfunded_fee_payer" }`
+## v0.3 — Transaction Guard (offline policy check)
+
+A local, server-side static checker for serialized legacy and v0 transactions. It never signs, broadcasts, calls an RPC or asks for wallet access. The hosted UI sends transaction bytes to the SolTrace server; run locally for privacy. Use unsigned transactions and never paste keys or recovery phrases.
+
+Open the **Transaction Guard** tab after `bun install` and `bun run dev` (port 3005). Three synthetic, unfunded demo transactions demonstrate memo-only `NO_FLAGS`, a 1 SOL transfer that exceeds the default 0.1 SOL cap (`BLOCK`), and a sensitive token delegate approval (`BLOCK`). Set a custom cap to experiment. `NO_FLAGS` is not a safety guarantee; transfers within the cap and unknown instructions still require manual review.
+
+API: `GET /api/guard/demo/memo` (also `transfer` or `approval`) returns a synthetic base64 transaction. `POST /api/guard` accepts JSON `{ "transaction": "...", "maxTransferSol": "0.1" }`. The cap is a nonnegative decimal string, compared as exact lamports against the aggregate of explicit decoded System transfers. It is not a total-loss or fee limit. The result includes verdict, findings, decoded accounts, signature-slot counts, and limitations; no signature verification or on-chain state/lookup-table/CPI simulation occurs. Unsupported versions and malformed input are rejected.
+
+Run `bun run typecheck`, `bun test`, and `bun run build:vercel` before deploying. Tests use synthetic transaction bytes and never need blockchain funds.
+

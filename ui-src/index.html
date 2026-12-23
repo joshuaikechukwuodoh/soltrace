@@ -44,6 +44,7 @@
           <button class="tab" data-tab="idl" role="tab">
             Anchor IDL Decoder <span class="badge">v2</span>
           </button>
+          <button class="tab" data-tab="guard" role="tab">Transaction Guard</button>
         </nav>
 
         <!-- TAB 1: SANDBOX -->
@@ -181,6 +182,30 @@
           </form>
 
           <div id="idlResultBox" class="stack hidden" style="margin-top:16px;"></div>
+        </section>
+
+        <section id="panel-guard" class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Transaction Guard</h2>
+              <p class="muted">Offline pre-sign policy check. No wallet, RPC or SOL needed.</p>
+            </div>
+          </div>
+          <div class="guard-demo-row">
+            <button type="button" class="btn btn-ghost" data-guard-demo="memo">Try harmless memo</button>
+            <button type="button" class="btn btn-ghost" data-guard-demo="transfer">Try 1 SOL transfer</button>
+            <button type="button" class="btn btn-ghost" data-guard-demo="approval">Try token delegate approval</button>
+          </div>
+          <form id="guardForm" class="stack">
+            <label for="guardTx">Base64 legacy or v0 transaction (unsigned recommended)</label>
+            <textarea id="guardTx" rows="4" required placeholder="Paste transaction bytes or load a synthetic demo..."></textarea>
+            <div class="guard-demo-row">
+              <label class="field-inline"><span>Explicit transfer cap (SOL)</span><input id="guardLimit" type="text" inputmode="decimal" value="0.1" required /></label>
+              <button type="submit" class="btn btn-primary">Check transaction</button>
+            </div>
+            <p class="muted small">Never paste a private key or seed phrase. This check is not a safety guarantee; transaction data is sent to the SolTrace server for parsing.</p>
+          </form>
+          <div id="guardResult" class="stack hidden" aria-live="polite"></div>
         </section>
 
         <!-- LOADING / ERROR BANNER -->

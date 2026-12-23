@@ -680,3 +680,11 @@ textarea:focus {
 .footer a:hover {
   text-decoration: underline;
 }
+.guard-demo-row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:12px 0; }
+.guard-report { margin-top:16px; overflow-wrap:anywhere; }
+.guard-metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin:16px 0; }
+.guard-metrics > div { border:1px solid rgba(148,163,184,.25); border-radius:8px; padding:12px; }
+.guard-metrics strong { display:block; font-size:1.15rem; margin-top:5px; }
+.guard-finding { display:flex; align-items:flex-start; gap:12px; padding:12px 0; border-top:1px solid rgba(148,163,184,.2); }
+.guard-finding p,.guard-instruction p { margin:4px 0; }
+.guard-instruction { padding:12px 0; border-top:1px solid rgba(148,163,184,.2); }

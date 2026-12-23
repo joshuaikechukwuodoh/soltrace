@@ -13,6 +13,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     document.getElementById(`panel-${btn.dataset.tab}`).classList.add("active");
+    if (btn.dataset.tab === "guard") resultsSection.classList.add("hidden");
   });
 });
 
@@ -51,6 +52,44 @@ async function postJson(url, payload) {
   }
   return json.data;
 }
+
+// Transaction Guard: three deterministic offline samples; never signs/broadcasts.
+const guardForm = document.getElementById("guardForm");
+const guardTx = document.getElementById("guardTx");
+const guardResult = document.getElementById("guardResult");
+let guardCheckId = 0;
+async function checkGuard() {
+  const checkId = ++guardCheckId;
+  guardResult.classList.remove("hidden");
+  guardResult.textContent = "Checking transaction structure and policy...";
+  try {
+    const result = await postJson("/api/guard", {transaction:guardTx.value, maxTransferSol:document.getElementById("guardLimit").value.trim()});
+    if (checkId !== guardCheckId) return;
+    const verdict = {BLOCK:"Blocked by policy",REVIEW:"Manual review required",NO_FLAGS:"No flags in static check"}[result.verdict];
+    const tone = {BLOCK:"tag-err",REVIEW:"tag-warn",NO_FLAGS:"tag-ok"}[result.verdict];
+    guardResult.innerHTML = `<article class="card guard-report"><div class="card-header"><h3>${escapeHtml(verdict)}</h3><span class="scenario-tag ${tone}">${escapeHtml(result.verdict)}</span></div>
+      <div class="guard-metrics"><div><span class="muted small">Explicit transfers (lamports)</span><strong>${escapeHtml(result.totalExplicitTransferLamports)}</strong></div><div><span class="muted small">Policy limit (lamports)</span><strong>${escapeHtml(result.transferLimitLamports)}</strong></div><div><span class="muted small">Signature slots populated</span><strong>${result.signaturesPresent} / ${result.requiredSignatures}</strong></div></div>
+      <p class="muted small">Fee payer: <code>${escapeHtml(result.feePayer)}</code> · Version: ${escapeHtml(result.version)}</p>
+      <h3>Policy findings</h3>${result.findings.length ? result.findings.map(f=>`<div class="guard-finding"><span class="scenario-tag ${f.severity==="block"?"tag-err":"tag-warn"}">${escapeHtml(f.severity.toUpperCase())}</span><div><strong>${escapeHtml(f.code)}${f.instruction===null? "" : ` · Instruction ${f.instruction+1}`}</strong><p>${escapeHtml(f.message)}</p></div></div>`).join("") : '<p class="muted">No configured policy flags were triggered.</p>'}
+      <h3>Decoded instructions</h3>${result.instructions.map(ix=>`<div class="guard-instruction"><strong>${ix.index+1}. ${escapeHtml(ix.action)}</strong><p class="muted small">${escapeHtml(ix.programName)} · ${escapeHtml(ix.programId)}</p>${ix.accounts.map(a=>`<div class="muted small"><code>${escapeHtml(a)}</code></div>`).join("")}</div>`).join("")}
+      <p class="muted small">${escapeHtml(result.limitations)}</p></article>`;
+  } catch (e) {
+    if (checkId === guardCheckId) guardResult.textContent = e.message;
+  }
+}
+guardForm.addEventListener("submit", e=>{e.preventDefault();checkGuard();});
+document.querySelectorAll("[data-guard-demo]").forEach(button=>button.addEventListener("click",async()=>{
+  const id = ++guardCheckId;
+  guardResult.classList.remove("hidden"); guardResult.textContent = "Loading synthetic sample...";
+  try {
+    const response = await fetch(`/api/guard/demo/${button.dataset.guardDemo}`);
+    const raw = await response.json();
+    if (id !== guardCheckId) return;
+    if (!response.ok) throw new Error(raw.error?.message || "Demo failed.");
+    guardTx.value = raw.data.transaction;
+    await checkGuard();
+  } catch (e) { if (id === guardCheckId) guardResult.textContent = e.message; }
+}));
 
 // Live Devnet Sandbox buttons
 document.querySelectorAll("[data-scenario]").forEach((btn) => {

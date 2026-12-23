@@ -2781,6 +2781,160 @@ var SAMPLE_ANCHOR_IDL = {
   ]
 };
 
+// src/solana/guard.ts
+var SYSTEM = "11111111111111111111111111111111";
+var TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+var TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+var MEMO = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+var BUDGET = "ComputeBudget111111111111111111111111111111";
+var MAX_TX_BYTES = 1232;
+function parseTransaction(input) {
+  const clean = input.trim().replace(/\s/g, "");
+  if (!clean || clean.length > Math.ceil(MAX_TX_BYTES / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean))
+    throw new Error("Invalid or oversized base64 transaction.");
+  const bytes = Buffer.from(clean, "base64");
+  if (bytes.length > MAX_TX_BYTES || bytes.toString("base64").replace(/=+$/, "") !== clean.replace(/=+$/, ""))
+    throw new Error("Invalid base64 encoding.");
+  let pos = 0;
+  function take(n) {
+    if (!Number.isInteger(n) || n < 0 || pos + n > bytes.length)
+      throw new Error("Truncated transaction.");
+    const part = bytes.subarray(pos, pos + n);
+    pos += n;
+    return part;
+  }
+  const byte = () => take(1)[0];
+  function compact() {
+    let value = 0;
+    for (let i = 0;i < 3; i++) {
+      const b = byte();
+      if (i === 2 && b > 3)
+        throw new Error("Invalid compact-u16.");
+      value |= (b & 127) << 7 * i;
+      if (!(b & 128)) {
+        if (i && b === 0)
+          throw new Error("Noncanonical compact-u16.");
+        return value;
+      }
+    }
+    throw new Error("Invalid compact-u16.");
+  }
+  const signatures = compact();
+  const sigBytes = take(signatures * 64);
+  if (pos >= bytes.length)
+    throw new Error("Missing transaction message.");
+  const version = bytes[pos] & 128 ? byte() & 127 : "legacy";
+  if (version !== "legacy" && version !== 0)
+    throw new Error("Unsupported transaction version; only legacy and v0 are checked.");
+  const required = byte(), readonlySigned = byte(), readonlyUnsigned = byte();
+  const count = compact();
+  if (!required || signatures !== required || required > count || readonlySigned >= required || readonlyUnsigned > count - required || count > 256)
+    throw new Error("Invalid message header or signature count.");
+  const keys = Array.from({ length: count }, () => base58Encode(take(32)));
+  if (new Set(keys).size !== count)
+    throw new Error("Duplicate static account keys.");
+  take(32);
+  const ixCount = compact();
+  const instructions = [];
+  for (let i = 0;i < ixCount; i++) {
+    const program = byte();
+    if (program >= count || program === 0)
+      throw new Error("Invalid program account index.");
+    const accounts = Array.from(take(compact()));
+    const data = take(compact());
+    instructions.push({ program: keys[program], accounts, data });
+  }
+  let lookups = 0, loaded = 0;
+  if (version === 0) {
+    lookups = compact();
+    for (let i = 0;i < lookups; i++) {
+      take(32);
+      const writable = compact();
+      take(writable);
+      const readonly = compact();
+      take(readonly);
+      if (!writable && !readonly)
+        throw new Error("Empty lookup table entry.");
+      loaded += writable + readonly;
+    }
+  }
+  if (pos !== bytes.length || count + loaded > 256 || instructions.some((ix) => ix.accounts.some((a) => a >= count + loaded)))
+    throw new Error("Invalid trailing bytes or account index.");
+  return { version, keys, required, signaturesPresent: Array.from({ length: required }, (_, i) => sigBytes.subarray(i * 64, (i + 1) * 64).some((b) => b !== 0)).filter(Boolean).length, lookups, instructions };
+}
+function guardTransaction(transaction, maxTransferSol = "0.1") {
+  if (!/^\d{1,10}(?:\.\d{1,9})?$/.test(maxTransferSol))
+    throw new Error("SOL transfer limit must be a nonnegative decimal with at most 9 decimal places.");
+  const [whole, fraction = ""] = maxTransferSol.split(".");
+  const limit = BigInt(whole) * 1000000000n + BigInt(fraction.padEnd(9, "0"));
+  const tx = parseTransaction(transaction);
+  const findings = [];
+  const add = (severity, code, instruction, message) => findings.push({ severity, code, instruction, message });
+  let total = 0n;
+  if (tx.lookups)
+    add("review", "UNRESOLVED_LOOKUPS", null, "Address lookup tables are not resolved offline. Review every loaded account using a trusted RPC before signing.");
+  const instructions = tx.instructions.map((ix, index) => {
+    const name = getProgramInfo(ix.program).name;
+    const data = ix.data;
+    let action = "Unreviewed instruction";
+    if (ix.program === SYSTEM && data.length === 12 && data.readUInt32LE(0) === 2 && ix.accounts.length >= 2) {
+      const amount = data.readBigUInt64LE(4);
+      total += amount;
+      action = "System SOL transfer";
+      add("review", "SOL_TRANSFER", index, `Transfers ${amount} lamports to ${tx.keys[ix.accounts[1]] ?? "an unresolved lookup-table account"}. Verify the recipient.`);
+    } else if (ix.program === TOKEN || ix.program === TOKEN_2022) {
+      const sensitive = { 4: "Approve delegate", 6: "Set authority", 8: "Burn tokens", 9: "Close token account", 13: "Approve checked", 15: "Burn checked" };
+      const op = data[0];
+      if (op !== undefined && sensitive[op]) {
+        action = sensitive[op];
+        add("block", "TOKEN_SENSITIVE", index, `${action}: this default policy blocks sensitive token permission or destructive operations.`);
+      } else {
+        action = "Token operation";
+        add("review", "TOKEN_REVIEW", index, "Token instruction requires manual verification of assets, amounts, accounts and extensions.");
+      }
+    } else if (ix.program === MEMO && ix.accounts.length === 0) {
+      action = "Memo (no accounts)";
+    } else if (ix.program === BUDGET && data.length === 5 && data[0] === 2) {
+      action = `Compute unit limit: ${data.readUInt32LE(1)}`;
+      add("review", "COMPUTE_LIMIT", index, "Compute unit limit can affect the priority fee; check it against the price.");
+    } else if (ix.program === BUDGET && data.length === 9 && data[0] === 3) {
+      action = `Compute price: ${data.readBigUInt64LE(1)} micro-lamports/CU`;
+      add("review", "COMPUTE_PRICE", index, "A priority-fee price is set; check the estimated fee before signing.");
+    } else {
+      add("review", "UNREVIEWED_PROGRAM", index, `${name}: this operation is not decoded by the guard. It may have additional effects, including CPI.`);
+    }
+    return { index, programId: ix.program, programName: name, action, accounts: ix.accounts.map((a) => tx.keys[a] ?? `Lookup account #${a}`) };
+  });
+  if (total > limit)
+    add("block", "TRANSFER_LIMIT", null, `Total explicit SOL transfers (${total} lamports) exceed the configured cap (${limit} lamports).`);
+  if (!instructions.length)
+    add("review", "EMPTY_MESSAGE", null, "No instructions were found; verify transaction intent and fees.");
+  return {
+    verdict: findings.some((f) => f.severity === "block") ? "BLOCK" : findings.length ? "REVIEW" : "NO_FLAGS",
+    version: tx.version,
+    feePayer: tx.keys[0],
+    requiredSignatures: tx.required,
+    signaturesPresent: tx.signaturesPresent,
+    lookupTables: tx.lookups,
+    totalExplicitTransferLamports: total.toString(),
+    transferLimitLamports: limit.toString(),
+    findings,
+    instructions,
+    limitations: "Static check only, not a safety guarantee. Signatures are not verified; fees, account state, mint details, CPI, lookup table contents and runtime effects are not fully assessed. Never sign solely on this result. No RPC, wallet connection or broadcasting is performed."
+  };
+}
+function guardDemo(scenario) {
+  const key = (n) => base58Encode(new Uint8Array(32).fill(n));
+  const payer = key(1), recipient = key(2), blockhash = key(3);
+  const signer = { pubkey: payer, isSigner: true, isWritable: true };
+  const destination = { pubkey: recipient, isSigner: false, isWritable: true };
+  const approval = Buffer.alloc(9);
+  approval[0] = 4;
+  approval.writeBigUInt64LE(1000000n, 1);
+  const instructions = scenario === "memo" ? [{ programId: MEMO, accounts: [], data: Buffer.from("SolTrace offline demo") }] : scenario === "transfer" ? [{ programId: SYSTEM, accounts: [signer, destination], data: encodeSystemTransfer(1000000000n) }] : [{ programId: TOKEN, accounts: [destination, { pubkey: key(4), isSigner: false, isWritable: false }, signer], data: approval }];
+  return buildUnsignedV0Base64(payer, blockhash, instructions);
+}
+
 // src/ui.ts
 var INDEX_HTML = `<!doctype html>
 <html lang="en">
@@ -2828,6 +2982,7 @@ var INDEX_HTML = `<!doctype html>
           <button class="tab" data-tab="idl" role="tab">
             Anchor IDL Decoder <span class="badge">v2</span>
           </button>
+          <button class="tab" data-tab="guard" role="tab">Transaction Guard</button>
         </nav>
 
         <!-- TAB 1: SANDBOX -->
@@ -2967,6 +3122,30 @@ var INDEX_HTML = `<!doctype html>
           <div id="idlResultBox" class="stack hidden" style="margin-top:16px;"></div>
         </section>
 
+        <section id="panel-guard" class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Transaction Guard</h2>
+              <p class="muted">Offline pre-sign policy check. No wallet, RPC or SOL needed.</p>
+            </div>
+          </div>
+          <div class="guard-demo-row">
+            <button type="button" class="btn btn-ghost" data-guard-demo="memo">Try harmless memo</button>
+            <button type="button" class="btn btn-ghost" data-guard-demo="transfer">Try 1 SOL transfer</button>
+            <button type="button" class="btn btn-ghost" data-guard-demo="approval">Try token delegate approval</button>
+          </div>
+          <form id="guardForm" class="stack">
+            <label for="guardTx">Base64 legacy or v0 transaction (unsigned recommended)</label>
+            <textarea id="guardTx" rows="4" required placeholder="Paste transaction bytes or load a synthetic demo..."></textarea>
+            <div class="guard-demo-row">
+              <label class="field-inline"><span>Explicit transfer cap (SOL)</span><input id="guardLimit" type="text" inputmode="decimal" value="0.1" required /></label>
+              <button type="submit" class="btn btn-primary">Check transaction</button>
+            </div>
+            <p class="muted small">Never paste a private key or seed phrase. This check is not a safety guarantee; transaction data is sent to the SolTrace server for parsing.</p>
+          </form>
+          <div id="guardResult" class="stack hidden" aria-live="polite"></div>
+        </section>
+
         <!-- LOADING / ERROR BANNER -->
         <div id="statusBanner" class="status-banner hidden"></div>
 
@@ -3061,6 +3240,587 @@ var INDEX_HTML = `<!doctype html>
     <script src="/app.js"></script>
   </body>
 </html>
+`;
+var APP_JS = `const clusterSelect = document.getElementById("clusterSelect");
+const customRpcInput = document.getElementById("customRpcInput");
+const statusBanner = document.getElementById("statusBanner");
+const resultsSection = document.getElementById("resultsSection");
+const samplesBar = document.getElementById("samplesBar");
+
+let lastSandboxBase64 = "";
+
+// Tab switching
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById(\`panel-\${btn.dataset.tab}\`).classList.add("active");
+    if (btn.dataset.tab === "guard") resultsSection.classList.add("hidden");
+  });
+});
+
+function showStatus(message, isError = false) {
+  statusBanner.textContent = message;
+  statusBanner.classList.remove("hidden", "error");
+  if (isError) statusBanner.classList.add("error");
+}
+
+function hideStatus() {
+  statusBanner.classList.add("hidden");
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function shortAddr(addr) {
+  if (!addr || addr.length < 12) return addr || "";
+  return \`\${addr.slice(0, 6)}...\${addr.slice(-6)}\`;
+}
+
+async function postJson(url, payload) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const json = await res.json();
+  if (!res.ok) {
+    throw new Error(json?.error?.message || \`Request failed (\${res.status})\`);
+  }
+  return json.data;
+}
+
+// Transaction Guard: three deterministic offline samples; never signs/broadcasts.
+const guardForm = document.getElementById("guardForm");
+const guardTx = document.getElementById("guardTx");
+const guardResult = document.getElementById("guardResult");
+let guardCheckId = 0;
+async function checkGuard() {
+  const checkId = ++guardCheckId;
+  guardResult.classList.remove("hidden");
+  guardResult.textContent = "Checking transaction structure and policy...";
+  try {
+    const result = await postJson("/api/guard", {transaction:guardTx.value, maxTransferSol:document.getElementById("guardLimit").value.trim()});
+    if (checkId !== guardCheckId) return;
+    const verdict = {BLOCK:"Blocked by policy",REVIEW:"Manual review required",NO_FLAGS:"No flags in static check"}[result.verdict];
+    const tone = {BLOCK:"tag-err",REVIEW:"tag-warn",NO_FLAGS:"tag-ok"}[result.verdict];
+    guardResult.innerHTML = \`<article class="card guard-report"><div class="card-header"><h3>\${escapeHtml(verdict)}</h3><span class="scenario-tag \${tone}">\${escapeHtml(result.verdict)}</span></div>
+      <div class="guard-metrics"><div><span class="muted small">Explicit transfers (lamports)</span><strong>\${escapeHtml(result.totalExplicitTransferLamports)}</strong></div><div><span class="muted small">Policy limit (lamports)</span><strong>\${escapeHtml(result.transferLimitLamports)}</strong></div><div><span class="muted small">Signature slots populated</span><strong>\${result.signaturesPresent} / \${result.requiredSignatures}</strong></div></div>
+      <p class="muted small">Fee payer: <code>\${escapeHtml(result.feePayer)}</code> · Version: \${escapeHtml(result.version)}</p>
+      <h3>Policy findings</h3>\${result.findings.length ? result.findings.map(f=>\`<div class="guard-finding"><span class="scenario-tag \${f.severity==="block"?"tag-err":"tag-warn"}">\${escapeHtml(f.severity.toUpperCase())}</span><div><strong>\${escapeHtml(f.code)}\${f.instruction===null? "" : \` · Instruction \${f.instruction+1}\`}</strong><p>\${escapeHtml(f.message)}</p></div></div>\`).join("") : '<p class="muted">No configured policy flags were triggered.</p>'}
+      <h3>Decoded instructions</h3>\${result.instructions.map(ix=>\`<div class="guard-instruction"><strong>\${ix.index+1}. \${escapeHtml(ix.action)}</strong><p class="muted small">\${escapeHtml(ix.programName)} · \${escapeHtml(ix.programId)}</p>\${ix.accounts.map(a=>\`<div class="muted small"><code>\${escapeHtml(a)}</code></div>\`).join("")}</div>\`).join("")}
+      <p class="muted small">\${escapeHtml(result.limitations)}</p></article>\`;
+  } catch (e) {
+    if (checkId === guardCheckId) guardResult.textContent = e.message;
+  }
+}
+guardForm.addEventListener("submit", e=>{e.preventDefault();checkGuard();});
+document.querySelectorAll("[data-guard-demo]").forEach(button=>button.addEventListener("click",async()=>{
+  const id = ++guardCheckId;
+  guardResult.classList.remove("hidden"); guardResult.textContent = "Loading synthetic sample...";
+  try {
+    const response = await fetch(\`/api/guard/demo/\${button.dataset.guardDemo}\`);
+    const raw = await response.json();
+    if (id !== guardCheckId) return;
+    if (!response.ok) throw new Error(raw.error?.message || "Demo failed.");
+    guardTx.value = raw.data.transaction;
+    await checkGuard();
+  } catch (e) { if (id === guardCheckId) guardResult.textContent = e.message; }
+}));
+
+// Live Devnet Sandbox buttons
+document.querySelectorAll("[data-scenario]").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const scenario = btn.dataset.scenario;
+    showStatus(\`Building & pre-flight simulating "\${scenario}" on live Solana Devnet RPC...\`);
+    try {
+      const data = await postJson("/api/sandbox", { scenario });
+      hideStatus();
+      renderResult(data);
+    } catch (err) {
+      showStatus(err.message, true);
+    }
+  });
+});
+
+// Inspect Signature form
+document.getElementById("inspectForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const signature = document.getElementById("signatureInput").value.trim();
+  if (!signature) return;
+  const cluster = clusterSelect.value;
+  const rpcUrl = customRpcInput.value.trim() || undefined;
+  showStatus(\`Fetching and decoding transaction on \${cluster}...\`);
+  try {
+    const data = await postJson("/api/inspect", { signature, cluster, rpcUrl });
+    hideStatus();
+    renderResult(data);
+  } catch (err) {
+    showStatus(err.message, true);
+  }
+});
+
+// Load Live Signatures
+document.getElementById("loadSamplesBtn").addEventListener("click", async () => {
+  const cluster = clusterSelect.value;
+  const rpcUrl = customRpcInput.value.trim();
+  showStatus(\`Fetching latest confirmed transactions from \${cluster}...\`);
+  try {
+    const query = new URLSearchParams({ cluster });
+    if (rpcUrl) query.set("rpcUrl", rpcUrl);
+    const res = await fetch(\`/api/samples?\${query.toString()}\`);
+    const json = await res.json();
+    if (!res.ok) throw new Error(json?.error?.message || "Could not load samples");
+    hideStatus();
+
+    const samples = json.data || [];
+    if (!samples.length) {
+      samplesBar.innerHTML = \`<span class="muted small">No recent signatures returned from \${escapeHtml(cluster)}.</span>\`;
+      samplesBar.classList.remove("hidden");
+      return;
+    }
+
+    samplesBar.innerHTML =
+      \`<span class="muted small">Live \${escapeHtml(cluster)} txs (click to inspect):</span>\` +
+      samples
+        .map(
+          (s) =>
+            \`<button type="button" class="sample-chip" data-sig="\${escapeHtml(s.signature)}">\${escapeHtml(
+              shortAddr(s.signature)
+            )} · slot \${s.slot}</button>\`
+        )
+        .join("");
+    samplesBar.classList.remove("hidden");
+
+    samplesBar.querySelectorAll(".sample-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        document.getElementById("signatureInput").value = chip.dataset.sig;
+        document.getElementById("inspectForm").dispatchEvent(new Event("submit"));
+      });
+    });
+  } catch (err) {
+    showStatus(err.message, true);
+  }
+});
+
+// Pre-flight Base64 Simulation form
+document.getElementById("simulateForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const transaction = document.getElementById("base64Input").value.trim();
+  if (!transaction) return;
+  const cluster = clusterSelect.value;
+  const rpcUrl = customRpcInput.value.trim() || undefined;
+  const replaceRecentBlockhash = document.getElementById("replaceBlockhashCheck").checked;
+  showStatus(\`Running pre-flight simulateTransaction on \${cluster}...\`);
+  try {
+    const data = await postJson("/api/simulate", {
+      transaction,
+      cluster,
+      rpcUrl,
+      replaceRecentBlockhash,
+    });
+    hideStatus();
+    renderResult(data);
+  } catch (err) {
+    showStatus(err.message, true);
+  }
+});
+
+// Load Sample Anchor IDL
+document.getElementById("loadSampleIdlBtn").addEventListener("click", async () => {
+  showStatus("Loading sample Anchor Escrow IDL...");
+  try {
+    const res = await fetch("/api/idl/sample");
+    const json = await res.json();
+    if (!res.ok) throw new Error(json?.error?.message || "Could not load sample IDL");
+    hideStatus();
+    document.getElementById("idlJsonInput").value = JSON.stringify(json.data.idl, null, 2);
+    document.getElementById("idlErrorCodeInput").value = String(json.data.sampleErrorCode);
+    document.getElementById("idlForm").dispatchEvent(new Event("submit"));
+  } catch (err) {
+    showStatus(err.message, true);
+  }
+});
+
+// Decode Anchor IDL form
+document.getElementById("idlForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const idl = document.getElementById("idlJsonInput").value.trim();
+  const errorCode = document.getElementById("idlErrorCodeInput").value.trim() || undefined;
+  const transaction = document.getElementById("idlTxInput").value.trim() || undefined;
+  if (!idl) return;
+
+  showStatus("Decoding Anchor IDL discriminators & custom error codes...");
+  try {
+    const data = await postJson("/api/idl/decode", { idl, errorCode, transaction });
+    hideStatus();
+    const box = document.getElementById("idlResultBox");
+    let html = "";
+
+    if (data.matchedError) {
+      html += \`
+        <div class="diagnosis-card">
+          <h3>Matched Custom Anchor Error: \${escapeHtml(data.matchedError.name)} (\${data.matchedError.code})</h3>
+          <div class="mono muted">Program: \${escapeHtml(data.programName)} · Hex: 0x\${data.matchedError.code.toString(16)}</div>
+          <p>\${escapeHtml(data.matchedError.msg)}</p>
+        </div>\`;
+    }
+
+    if (data.matchedInstructions && data.matchedInstructions.length) {
+      html += \`
+        <div class="card">
+          <div class="card-header"><h3>Matched Transaction Instructions</h3></div>
+          \${data.matchedInstructions
+            .map(
+              (m) => \`
+            <div class="ix-item">
+              <div class="ix-top">
+                <strong>Instruction #\${m.instructionIndex + 1} · \${escapeHtml(m.anchorName)}</strong>
+                <span class="mono muted">disc: 0x\${escapeHtml(m.discriminatorHex)}</span>
+              </div>
+              <div class="muted small">Accounts: \${escapeHtml(m.expectedAccounts.join(", ") || "none")}</div>
+            </div>\`
+            )
+            .join("")}
+        </div>\`;
+    }
+
+    html += \`
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <h3>Instruction Discriminators (\${escapeHtml(data.programName)})</h3>
+            <span class="muted small">\${data.instructionCount} instruction(s)</span>
+          </div>
+          \${
+            (data.allInstructions || []).length
+              ? \`<table class="diff-table">
+                  <thead><tr><th>Instruction</th><th>8-Byte Discriminator (Hex)</th><th>Accounts</th></tr></thead>
+                  <tbody>
+                    \${data.allInstructions
+                      .map(
+                        (ix) => \`
+                      <tr>
+                        <td><strong>\${escapeHtml(ix.name)}</strong></td>
+                        <td class="mono">0x\${escapeHtml(ix.discriminatorHex)}</td>
+                        <td class="muted small">\${escapeHtml(ix.accounts.join(", ") || "—")}</td>
+                      </tr>\`
+                      )
+                      .join("")}
+                  </tbody>
+                </table>\`
+              : \`<p class="muted">No instructions defined in IDL.</p>\`
+          }
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Custom Error Catalog</h3>
+            <span class="muted small">\${data.errorCount} error(s)</span>
+          </div>
+          \${
+            (data.allErrors || []).length
+              ? \`<table class="diff-table">
+                  <thead><tr><th>Code</th><th>Name</th><th>Message</th></tr></thead>
+                  <tbody>
+                    \${data.allErrors
+                      .map(
+                        (er) => \`
+                      <tr>
+                        <td class="mono">\${er.code} (\${escapeHtml(er.hex)})</td>
+                        <td><strong>\${escapeHtml(er.name)}</strong></td>
+                        <td class="muted small">\${escapeHtml(er.msg)}</td>
+                      </tr>\`
+                      )
+                      .join("")}
+                  </tbody>
+                </table>\`
+              : \`<p class="muted">No custom errors defined in IDL.</p>\`
+          }
+        </div>
+      </div>\`;
+
+    box.innerHTML = html;
+    box.classList.remove("hidden");
+  } catch (err) {
+    showStatus(err.message, true);
+  }
+});
+
+// Copy generated sandbox tx into Simulator tab
+document.getElementById("loadIntoSimBtn").addEventListener("click", () => {
+  if (!lastSandboxBase64) return;
+  document.getElementById("base64Input").value = lastSandboxBase64;
+  document.querySelector('[data-tab="simulate"]').click();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+});
+
+function renderCpiNode(node) {
+  const statusTag =
+    node.status === "success"
+      ? \`<span class="scenario-tag tag-ok">success</span>\`
+      : node.status === "failed"
+        ? \`<span class="scenario-tag tag-err">failed</span>\`
+        : \`<span class="scenario-tag tag-warn">unknown</span>\`;
+
+  const cuText =
+    node.computeUnitsConsumed !== null
+      ? \`<span class="mono muted">\${node.computeUnitsConsumed.toLocaleString()} CU</span>\`
+      : "";
+
+  const logsHtml = (node.logs || [])
+    .map((line) => \`<div class="cpi-log">\${escapeHtml(line)}</div>\`)
+    .join("");
+
+  const errHtml = node.errorMessage
+    ? \`<div class="cpi-log" style="color:#f87171;">Error: \${escapeHtml(node.errorMessage)}</div>\`
+    : "";
+
+  const childrenHtml = (node.children || []).map(renderCpiNode).join("");
+
+  return \`
+    <div class="cpi-node">
+      <div class="cpi-header">
+        <strong>\${escapeHtml(node.programName)}</strong>
+        <span class="mono muted">[depth \${node.depth}]</span>
+        \${statusTag}
+        \${cuText}
+      </div>
+      \${logsHtml}
+      \${errHtml}
+      \${childrenHtml}
+    </div>
+  \`;
+}
+
+function renderResult(data) {
+  resultsSection.classList.remove("hidden");
+
+  document.getElementById("resultModeBadge").textContent =
+    data.mode === "inspect" ? \`ON-CHAIN · \${data.cluster}\` : \`PRE-FLIGHT SIMULATION · \${data.cluster}\`;
+  document.getElementById("resultTitle").textContent =
+    data.scenarioLabel ||
+    (data.signature ? \`Signature \${shortAddr(data.signature)}\` : "Pre-Flight Simulation Result");
+
+  const actionsEl = document.getElementById("resultActions");
+  actionsEl.innerHTML = data.explorerUrl
+    ? \`<a href="\${escapeHtml(data.explorerUrl)}" target="_blank" rel="noreferrer">View on Solana Explorer ↗</a>\`
+    : "";
+
+  // KPIs
+  const cuPct = ((data.computeUnitsConsumed / 200000) * 100).toFixed(1);
+  const kpis = [
+    {
+      label: "Execution Status",
+      value: data.status === "success" ? "SUCCESS" : "FAILED",
+      cls: data.status === "success" ? "ok" : "fail",
+    },
+    {
+      label: "Compute Units",
+      value: \`\${Number(data.computeUnitsConsumed || 0).toLocaleString()} CU\`,
+      cls: "",
+    },
+    {
+      label: "Tx Version",
+      value: data.version === "legacy" ? "Legacy" : \`v\${data.version}\`,
+      cls: "",
+    },
+    {
+      label: "Max CPI Depth",
+      value: String(data.trace?.maxDepth ?? 0),
+      cls: "",
+    },
+  ];
+
+  if (data.mode === "inspect") {
+    kpis.splice(2, 0, {
+      label: "Network Fee",
+      value: \`\${data.feeSol} SOL\`,
+      cls: "",
+    });
+  }
+
+  document.getElementById("kpiGrid").innerHTML = kpis
+    .map(
+      (k) => \`
+      <div class="kpi-card">
+        <div class="kpi-label">\${escapeHtml(k.label)}</div>
+        <div class="kpi-value \${k.cls}">\${escapeHtml(k.value)}</div>
+      </div>\`
+    )
+    .join("");
+
+  // Error Diagnosis
+  const diagEl = document.getElementById("diagnosisCard");
+  if (data.errorDiagnosis) {
+    const d = data.errorDiagnosis;
+    diagEl.innerHTML = \`
+      <h3>\${escapeHtml(d.title)}</h3>
+      <div class="mono muted">Code: \${escapeHtml(d.code)}\${
+        d.programName ? \` · Program: \${escapeHtml(d.programName)}\` : ""
+      }\${typeof d.instructionIndex === "number" ? \` · Instruction #\${d.instructionIndex + 1}\` : ""}</div>
+      <p>\${escapeHtml(d.explanation)}</p>
+      <div class="diagnosis-fix"><strong>Recommended Fix:</strong> \${escapeHtml(d.suggestion)}</div>
+    \`;
+    diagEl.classList.remove("hidden");
+  } else {
+    diagEl.classList.add("hidden");
+  }
+
+  // CU Optimization Advisor
+  const advisorCard = document.getElementById("advisorCard");
+  const tips = data.optimizations || [];
+  if (tips.length) {
+    document.getElementById("advisorBody").innerHTML = tips
+      .map(
+        (t) => \`
+        <div class="advisor-item \${escapeHtml(t.severity)}">
+          <div class="advisor-title">\${escapeHtml(t.title)}</div>
+          <div class="muted">\${escapeHtml(t.detail)}</div>
+        </div>\`
+      )
+      .join("");
+    advisorCard.classList.remove("hidden");
+  } else {
+    advisorCard.classList.add("hidden");
+  }
+
+  // Sandbox base64 box
+  const sbCard = document.getElementById("sandboxPayloadCard");
+  if (data.base64Transaction) {
+    lastSandboxBase64 = data.base64Transaction;
+    document.getElementById("sandboxBase64Pre").textContent = data.base64Transaction;
+    sbCard.classList.remove("hidden");
+  } else {
+    sbCard.classList.add("hidden");
+  }
+
+  // CU Profiler
+  document.getElementById("cuBudgetLabel").textContent = \`\${cuPct}% of 200k default limit\`;
+  const cuList = data.trace?.programCompute || [];
+  document.getElementById("cuProfilerBody").innerHTML = cuList.length
+    ? cuList
+        .map(
+          (p) => \`
+        <div class="cu-row">
+          <div class="cu-row-top">
+            <span><strong>\${escapeHtml(p.programName)}</strong> <span class="muted small">(\${p.invocations}x)</span></span>
+            <span class="mono">\${p.totalComputeUnits.toLocaleString()} CU (\${p.sharePercent}%)</span>
+          </div>
+          <div class="cu-bar-track">
+            <div class="cu-bar-fill" style="width: \${Math.max(p.sharePercent, p.totalComputeUnits > 0 ? 4 : 0)}%"></div>
+          </div>
+        </div>\`
+        )
+        .join("")
+    : \`<p class="muted">No compute-unit consumption logs emitted (transaction may have failed before BPF execution).</p>\`;
+
+  // Instructions
+  const ixs = data.instructions || [];
+  document.getElementById("ixCountLabel").textContent = \`\${ixs.length} instruction(s)\`;
+  document.getElementById("instructionsBody").innerHTML = ixs.length
+    ? ixs
+        .map(
+          (ix) => \`
+        <div class="ix-item">
+          <div class="ix-top">
+            <strong>#\${ix.index + 1} · \${escapeHtml(ix.programName)}</strong>
+            <span class="badge">\${escapeHtml(ix.parsedType || ix.category)}</span>
+          </div>
+          <div class="mono muted" style="margin-top:4px;">\${escapeHtml(ix.programId)}</div>
+        </div>\`
+        )
+        .join("")
+    : \`<p class="muted">No instructions decoded.</p>\`;
+
+  // Balance Diffs
+  const diffsCard = document.getElementById("diffsCard");
+  if (data.mode === "inspect" && ((data.solDiffs || []).length || (data.tokenDiffs || []).length)) {
+    let html = "";
+    if ((data.solDiffs || []).length) {
+      html += \`
+        <table class="diff-table">
+          <thead>
+            <tr>
+              <th>Account</th>
+              <th>Roles</th>
+              <th>Before (lamports)</th>
+              <th>After (lamports)</th>
+              <th>SOL Delta</th>
+            </tr>
+          </thead>
+          <tbody>
+            \${data.solDiffs
+              .map(
+                (r) => \`
+              <tr>
+                <td class="mono">\${escapeHtml(shortAddr(r.address))}</td>
+                <td class="muted small">\${r.isSigner ? "Signer " : ""}\${r.isWritable ? "Writable" : "Read-Only"}</td>
+                <td class="mono">\${r.beforeLamports.toLocaleString()}</td>
+                <td class="mono">\${r.afterLamports.toLocaleString()}</td>
+                <td class="\${r.deltaSol >= 0 ? "delta-pos" : "delta-neg"}">\${r.deltaSol >= 0 ? "+" : ""}\${r.deltaSol} SOL</td>
+              </tr>\`
+              )
+              .join("")}
+          </tbody>
+        </table>\`;
+    }
+    if ((data.tokenDiffs || []).length) {
+      html += \`
+        <h3 style="margin:14px 0 8px;">SPL Token Changes</h3>
+        <table class="diff-table">
+          <thead>
+            <tr>
+              <th>Owner</th>
+              <th>Token Mint</th>
+              <th>Before</th>
+              <th>After</th>
+              <th>Delta</th>
+            </tr>
+          </thead>
+          <tbody>
+            \${data.tokenDiffs
+              .map(
+                (t) => \`
+              <tr>
+                <td class="mono">\${escapeHtml(shortAddr(t.owner))}</td>
+                <td class="mono">\${escapeHtml(shortAddr(t.mint))}</td>
+                <td class="mono">\${escapeHtml(t.beforeAmount)}</td>
+                <td class="mono">\${escapeHtml(t.afterAmount)}</td>
+                <td class="\${t.deltaAmount >= 0 ? "delta-pos" : "delta-neg"}">\${t.deltaAmount >= 0 ? "+" : ""}\${t.deltaAmount}</td>
+              </tr>\`
+              )
+              .join("")}
+          </tbody>
+        </table>\`;
+    }
+    document.getElementById("diffsBody").innerHTML = html;
+    diffsCard.classList.remove("hidden");
+  } else {
+    diffsCard.classList.add("hidden");
+  }
+
+  // CPI Tree
+  const invocations = data.trace?.invocations || [];
+  document.getElementById("traceMetaLabel").textContent = \`\${invocations.length} root call(s)\`;
+  document.getElementById("cpiTreeBody").innerHTML = invocations.length
+    ? invocations.map(renderCpiNode).join("")
+    : \`<p class="muted">No program invocations recorded in runtime logs.</p>\`;
+
+  // Raw Logs
+  const rawLogs = data.rawLogs || [];
+  document.getElementById("rawLogCountLabel").textContent = \`\${rawLogs.length} line(s)\`;
+  document.getElementById("rawLogsPre").textContent = rawLogs.length
+    ? rawLogs.join("\\n")
+    : "(No logs returned by RPC)";
+
+  resultsSection.scrollIntoView({ behavior: "smooth", block: "start" });
+}
 `;
 var STYLES_CSS = `:root {
   --bg: #f2f0eb;
@@ -3744,548 +4504,14 @@ textarea:focus {
 .footer a:hover {
   text-decoration: underline;
 }
-`;
-var APP_JS = `const clusterSelect = document.getElementById("clusterSelect");
-const customRpcInput = document.getElementById("customRpcInput");
-const statusBanner = document.getElementById("statusBanner");
-const resultsSection = document.getElementById("resultsSection");
-const samplesBar = document.getElementById("samplesBar");
-
-let lastSandboxBase64 = "";
-
-// Tab switching
-document.querySelectorAll(".tab").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
-    btn.classList.add("active");
-    document.getElementById(\`panel-\${btn.dataset.tab}\`).classList.add("active");
-  });
-});
-
-function showStatus(message, isError = false) {
-  statusBanner.textContent = message;
-  statusBanner.classList.remove("hidden", "error");
-  if (isError) statusBanner.classList.add("error");
-}
-
-function hideStatus() {
-  statusBanner.classList.add("hidden");
-}
-
-function escapeHtml(str) {
-  return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function shortAddr(addr) {
-  if (!addr || addr.length < 12) return addr || "";
-  return \`\${addr.slice(0, 6)}...\${addr.slice(-6)}\`;
-}
-
-async function postJson(url, payload) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const json = await res.json();
-  if (!res.ok) {
-    throw new Error(json?.error?.message || \`Request failed (\${res.status})\`);
-  }
-  return json.data;
-}
-
-// Live Devnet Sandbox buttons
-document.querySelectorAll("[data-scenario]").forEach((btn) => {
-  btn.addEventListener("click", async () => {
-    const scenario = btn.dataset.scenario;
-    showStatus(\`Building & pre-flight simulating "\${scenario}" on live Solana Devnet RPC...\`);
-    try {
-      const data = await postJson("/api/sandbox", { scenario });
-      hideStatus();
-      renderResult(data);
-    } catch (err) {
-      showStatus(err.message, true);
-    }
-  });
-});
-
-// Inspect Signature form
-document.getElementById("inspectForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const signature = document.getElementById("signatureInput").value.trim();
-  if (!signature) return;
-  const cluster = clusterSelect.value;
-  const rpcUrl = customRpcInput.value.trim() || undefined;
-  showStatus(\`Fetching and decoding transaction on \${cluster}...\`);
-  try {
-    const data = await postJson("/api/inspect", { signature, cluster, rpcUrl });
-    hideStatus();
-    renderResult(data);
-  } catch (err) {
-    showStatus(err.message, true);
-  }
-});
-
-// Load Live Signatures
-document.getElementById("loadSamplesBtn").addEventListener("click", async () => {
-  const cluster = clusterSelect.value;
-  const rpcUrl = customRpcInput.value.trim();
-  showStatus(\`Fetching latest confirmed transactions from \${cluster}...\`);
-  try {
-    const query = new URLSearchParams({ cluster });
-    if (rpcUrl) query.set("rpcUrl", rpcUrl);
-    const res = await fetch(\`/api/samples?\${query.toString()}\`);
-    const json = await res.json();
-    if (!res.ok) throw new Error(json?.error?.message || "Could not load samples");
-    hideStatus();
-
-    const samples = json.data || [];
-    if (!samples.length) {
-      samplesBar.innerHTML = \`<span class="muted small">No recent signatures returned from \${escapeHtml(cluster)}.</span>\`;
-      samplesBar.classList.remove("hidden");
-      return;
-    }
-
-    samplesBar.innerHTML =
-      \`<span class="muted small">Live \${escapeHtml(cluster)} txs (click to inspect):</span>\` +
-      samples
-        .map(
-          (s) =>
-            \`<button type="button" class="sample-chip" data-sig="\${escapeHtml(s.signature)}">\${escapeHtml(
-              shortAddr(s.signature)
-            )} · slot \${s.slot}</button>\`
-        )
-        .join("");
-    samplesBar.classList.remove("hidden");
-
-    samplesBar.querySelectorAll(".sample-chip").forEach((chip) => {
-      chip.addEventListener("click", () => {
-        document.getElementById("signatureInput").value = chip.dataset.sig;
-        document.getElementById("inspectForm").dispatchEvent(new Event("submit"));
-      });
-    });
-  } catch (err) {
-    showStatus(err.message, true);
-  }
-});
-
-// Pre-flight Base64 Simulation form
-document.getElementById("simulateForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const transaction = document.getElementById("base64Input").value.trim();
-  if (!transaction) return;
-  const cluster = clusterSelect.value;
-  const rpcUrl = customRpcInput.value.trim() || undefined;
-  const replaceRecentBlockhash = document.getElementById("replaceBlockhashCheck").checked;
-  showStatus(\`Running pre-flight simulateTransaction on \${cluster}...\`);
-  try {
-    const data = await postJson("/api/simulate", {
-      transaction,
-      cluster,
-      rpcUrl,
-      replaceRecentBlockhash,
-    });
-    hideStatus();
-    renderResult(data);
-  } catch (err) {
-    showStatus(err.message, true);
-  }
-});
-
-// Load Sample Anchor IDL
-document.getElementById("loadSampleIdlBtn").addEventListener("click", async () => {
-  showStatus("Loading sample Anchor Escrow IDL...");
-  try {
-    const res = await fetch("/api/idl/sample");
-    const json = await res.json();
-    if (!res.ok) throw new Error(json?.error?.message || "Could not load sample IDL");
-    hideStatus();
-    document.getElementById("idlJsonInput").value = JSON.stringify(json.data.idl, null, 2);
-    document.getElementById("idlErrorCodeInput").value = String(json.data.sampleErrorCode);
-    document.getElementById("idlForm").dispatchEvent(new Event("submit"));
-  } catch (err) {
-    showStatus(err.message, true);
-  }
-});
-
-// Decode Anchor IDL form
-document.getElementById("idlForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const idl = document.getElementById("idlJsonInput").value.trim();
-  const errorCode = document.getElementById("idlErrorCodeInput").value.trim() || undefined;
-  const transaction = document.getElementById("idlTxInput").value.trim() || undefined;
-  if (!idl) return;
-
-  showStatus("Decoding Anchor IDL discriminators & custom error codes...");
-  try {
-    const data = await postJson("/api/idl/decode", { idl, errorCode, transaction });
-    hideStatus();
-    const box = document.getElementById("idlResultBox");
-    let html = "";
-
-    if (data.matchedError) {
-      html += \`
-        <div class="diagnosis-card">
-          <h3>Matched Custom Anchor Error: \${escapeHtml(data.matchedError.name)} (\${data.matchedError.code})</h3>
-          <div class="mono muted">Program: \${escapeHtml(data.programName)} · Hex: 0x\${data.matchedError.code.toString(16)}</div>
-          <p>\${escapeHtml(data.matchedError.msg)}</p>
-        </div>\`;
-    }
-
-    if (data.matchedInstructions && data.matchedInstructions.length) {
-      html += \`
-        <div class="card">
-          <div class="card-header"><h3>Matched Transaction Instructions</h3></div>
-          \${data.matchedInstructions
-            .map(
-              (m) => \`
-            <div class="ix-item">
-              <div class="ix-top">
-                <strong>Instruction #\${m.instructionIndex + 1} · \${escapeHtml(m.anchorName)}</strong>
-                <span class="mono muted">disc: 0x\${escapeHtml(m.discriminatorHex)}</span>
-              </div>
-              <div class="muted small">Accounts: \${escapeHtml(m.expectedAccounts.join(", ") || "none")}</div>
-            </div>\`
-            )
-            .join("")}
-        </div>\`;
-    }
-
-    html += \`
-      <div class="two-col">
-        <div class="card">
-          <div class="card-header">
-            <h3>Instruction Discriminators (\${escapeHtml(data.programName)})</h3>
-            <span class="muted small">\${data.instructionCount} instruction(s)</span>
-          </div>
-          \${
-            (data.allInstructions || []).length
-              ? \`<table class="diff-table">
-                  <thead><tr><th>Instruction</th><th>8-Byte Discriminator (Hex)</th><th>Accounts</th></tr></thead>
-                  <tbody>
-                    \${data.allInstructions
-                      .map(
-                        (ix) => \`
-                      <tr>
-                        <td><strong>\${escapeHtml(ix.name)}</strong></td>
-                        <td class="mono">0x\${escapeHtml(ix.discriminatorHex)}</td>
-                        <td class="muted small">\${escapeHtml(ix.accounts.join(", ") || "—")}</td>
-                      </tr>\`
-                      )
-                      .join("")}
-                  </tbody>
-                </table>\`
-              : \`<p class="muted">No instructions defined in IDL.</p>\`
-          }
-        </div>
-        <div class="card">
-          <div class="card-header">
-            <h3>Custom Error Catalog</h3>
-            <span class="muted small">\${data.errorCount} error(s)</span>
-          </div>
-          \${
-            (data.allErrors || []).length
-              ? \`<table class="diff-table">
-                  <thead><tr><th>Code</th><th>Name</th><th>Message</th></tr></thead>
-                  <tbody>
-                    \${data.allErrors
-                      .map(
-                        (er) => \`
-                      <tr>
-                        <td class="mono">\${er.code} (\${escapeHtml(er.hex)})</td>
-                        <td><strong>\${escapeHtml(er.name)}</strong></td>
-                        <td class="muted small">\${escapeHtml(er.msg)}</td>
-                      </tr>\`
-                      )
-                      .join("")}
-                  </tbody>
-                </table>\`
-              : \`<p class="muted">No custom errors defined in IDL.</p>\`
-          }
-        </div>
-      </div>\`;
-
-    box.innerHTML = html;
-    box.classList.remove("hidden");
-  } catch (err) {
-    showStatus(err.message, true);
-  }
-});
-
-// Copy generated sandbox tx into Simulator tab
-document.getElementById("loadIntoSimBtn").addEventListener("click", () => {
-  if (!lastSandboxBase64) return;
-  document.getElementById("base64Input").value = lastSandboxBase64;
-  document.querySelector('[data-tab="simulate"]').click();
-  window.scrollTo({ top: 0, behavior: "smooth" });
-});
-
-function renderCpiNode(node) {
-  const statusTag =
-    node.status === "success"
-      ? \`<span class="scenario-tag tag-ok">success</span>\`
-      : node.status === "failed"
-        ? \`<span class="scenario-tag tag-err">failed</span>\`
-        : \`<span class="scenario-tag tag-warn">unknown</span>\`;
-
-  const cuText =
-    node.computeUnitsConsumed !== null
-      ? \`<span class="mono muted">\${node.computeUnitsConsumed.toLocaleString()} CU</span>\`
-      : "";
-
-  const logsHtml = (node.logs || [])
-    .map((line) => \`<div class="cpi-log">\${escapeHtml(line)}</div>\`)
-    .join("");
-
-  const errHtml = node.errorMessage
-    ? \`<div class="cpi-log" style="color:#f87171;">Error: \${escapeHtml(node.errorMessage)}</div>\`
-    : "";
-
-  const childrenHtml = (node.children || []).map(renderCpiNode).join("");
-
-  return \`
-    <div class="cpi-node">
-      <div class="cpi-header">
-        <strong>\${escapeHtml(node.programName)}</strong>
-        <span class="mono muted">[depth \${node.depth}]</span>
-        \${statusTag}
-        \${cuText}
-      </div>
-      \${logsHtml}
-      \${errHtml}
-      \${childrenHtml}
-    </div>
-  \`;
-}
-
-function renderResult(data) {
-  resultsSection.classList.remove("hidden");
-
-  document.getElementById("resultModeBadge").textContent =
-    data.mode === "inspect" ? \`ON-CHAIN · \${data.cluster}\` : \`PRE-FLIGHT SIMULATION · \${data.cluster}\`;
-  document.getElementById("resultTitle").textContent =
-    data.scenarioLabel ||
-    (data.signature ? \`Signature \${shortAddr(data.signature)}\` : "Pre-Flight Simulation Result");
-
-  const actionsEl = document.getElementById("resultActions");
-  actionsEl.innerHTML = data.explorerUrl
-    ? \`<a href="\${escapeHtml(data.explorerUrl)}" target="_blank" rel="noreferrer">View on Solana Explorer ↗</a>\`
-    : "";
-
-  // KPIs
-  const cuPct = ((data.computeUnitsConsumed / 200000) * 100).toFixed(1);
-  const kpis = [
-    {
-      label: "Execution Status",
-      value: data.status === "success" ? "SUCCESS" : "FAILED",
-      cls: data.status === "success" ? "ok" : "fail",
-    },
-    {
-      label: "Compute Units",
-      value: \`\${Number(data.computeUnitsConsumed || 0).toLocaleString()} CU\`,
-      cls: "",
-    },
-    {
-      label: "Tx Version",
-      value: data.version === "legacy" ? "Legacy" : \`v\${data.version}\`,
-      cls: "",
-    },
-    {
-      label: "Max CPI Depth",
-      value: String(data.trace?.maxDepth ?? 0),
-      cls: "",
-    },
-  ];
-
-  if (data.mode === "inspect") {
-    kpis.splice(2, 0, {
-      label: "Network Fee",
-      value: \`\${data.feeSol} SOL\`,
-      cls: "",
-    });
-  }
-
-  document.getElementById("kpiGrid").innerHTML = kpis
-    .map(
-      (k) => \`
-      <div class="kpi-card">
-        <div class="kpi-label">\${escapeHtml(k.label)}</div>
-        <div class="kpi-value \${k.cls}">\${escapeHtml(k.value)}</div>
-      </div>\`
-    )
-    .join("");
-
-  // Error Diagnosis
-  const diagEl = document.getElementById("diagnosisCard");
-  if (data.errorDiagnosis) {
-    const d = data.errorDiagnosis;
-    diagEl.innerHTML = \`
-      <h3>\${escapeHtml(d.title)}</h3>
-      <div class="mono muted">Code: \${escapeHtml(d.code)}\${
-        d.programName ? \` · Program: \${escapeHtml(d.programName)}\` : ""
-      }\${typeof d.instructionIndex === "number" ? \` · Instruction #\${d.instructionIndex + 1}\` : ""}</div>
-      <p>\${escapeHtml(d.explanation)}</p>
-      <div class="diagnosis-fix"><strong>Recommended Fix:</strong> \${escapeHtml(d.suggestion)}</div>
-    \`;
-    diagEl.classList.remove("hidden");
-  } else {
-    diagEl.classList.add("hidden");
-  }
-
-  // CU Optimization Advisor
-  const advisorCard = document.getElementById("advisorCard");
-  const tips = data.optimizations || [];
-  if (tips.length) {
-    document.getElementById("advisorBody").innerHTML = tips
-      .map(
-        (t) => \`
-        <div class="advisor-item \${escapeHtml(t.severity)}">
-          <div class="advisor-title">\${escapeHtml(t.title)}</div>
-          <div class="muted">\${escapeHtml(t.detail)}</div>
-        </div>\`
-      )
-      .join("");
-    advisorCard.classList.remove("hidden");
-  } else {
-    advisorCard.classList.add("hidden");
-  }
-
-  // Sandbox base64 box
-  const sbCard = document.getElementById("sandboxPayloadCard");
-  if (data.base64Transaction) {
-    lastSandboxBase64 = data.base64Transaction;
-    document.getElementById("sandboxBase64Pre").textContent = data.base64Transaction;
-    sbCard.classList.remove("hidden");
-  } else {
-    sbCard.classList.add("hidden");
-  }
-
-  // CU Profiler
-  document.getElementById("cuBudgetLabel").textContent = \`\${cuPct}% of 200k default limit\`;
-  const cuList = data.trace?.programCompute || [];
-  document.getElementById("cuProfilerBody").innerHTML = cuList.length
-    ? cuList
-        .map(
-          (p) => \`
-        <div class="cu-row">
-          <div class="cu-row-top">
-            <span><strong>\${escapeHtml(p.programName)}</strong> <span class="muted small">(\${p.invocations}x)</span></span>
-            <span class="mono">\${p.totalComputeUnits.toLocaleString()} CU (\${p.sharePercent}%)</span>
-          </div>
-          <div class="cu-bar-track">
-            <div class="cu-bar-fill" style="width: \${Math.max(p.sharePercent, p.totalComputeUnits > 0 ? 4 : 0)}%"></div>
-          </div>
-        </div>\`
-        )
-        .join("")
-    : \`<p class="muted">No compute-unit consumption logs emitted (transaction may have failed before BPF execution).</p>\`;
-
-  // Instructions
-  const ixs = data.instructions || [];
-  document.getElementById("ixCountLabel").textContent = \`\${ixs.length} instruction(s)\`;
-  document.getElementById("instructionsBody").innerHTML = ixs.length
-    ? ixs
-        .map(
-          (ix) => \`
-        <div class="ix-item">
-          <div class="ix-top">
-            <strong>#\${ix.index + 1} · \${escapeHtml(ix.programName)}</strong>
-            <span class="badge">\${escapeHtml(ix.parsedType || ix.category)}</span>
-          </div>
-          <div class="mono muted" style="margin-top:4px;">\${escapeHtml(ix.programId)}</div>
-        </div>\`
-        )
-        .join("")
-    : \`<p class="muted">No instructions decoded.</p>\`;
-
-  // Balance Diffs
-  const diffsCard = document.getElementById("diffsCard");
-  if (data.mode === "inspect" && ((data.solDiffs || []).length || (data.tokenDiffs || []).length)) {
-    let html = "";
-    if ((data.solDiffs || []).length) {
-      html += \`
-        <table class="diff-table">
-          <thead>
-            <tr>
-              <th>Account</th>
-              <th>Roles</th>
-              <th>Before (lamports)</th>
-              <th>After (lamports)</th>
-              <th>SOL Delta</th>
-            </tr>
-          </thead>
-          <tbody>
-            \${data.solDiffs
-              .map(
-                (r) => \`
-              <tr>
-                <td class="mono">\${escapeHtml(shortAddr(r.address))}</td>
-                <td class="muted small">\${r.isSigner ? "Signer " : ""}\${r.isWritable ? "Writable" : "Read-Only"}</td>
-                <td class="mono">\${r.beforeLamports.toLocaleString()}</td>
-                <td class="mono">\${r.afterLamports.toLocaleString()}</td>
-                <td class="\${r.deltaSol >= 0 ? "delta-pos" : "delta-neg"}">\${r.deltaSol >= 0 ? "+" : ""}\${r.deltaSol} SOL</td>
-              </tr>\`
-              )
-              .join("")}
-          </tbody>
-        </table>\`;
-    }
-    if ((data.tokenDiffs || []).length) {
-      html += \`
-        <h3 style="margin:14px 0 8px;">SPL Token Changes</h3>
-        <table class="diff-table">
-          <thead>
-            <tr>
-              <th>Owner</th>
-              <th>Token Mint</th>
-              <th>Before</th>
-              <th>After</th>
-              <th>Delta</th>
-            </tr>
-          </thead>
-          <tbody>
-            \${data.tokenDiffs
-              .map(
-                (t) => \`
-              <tr>
-                <td class="mono">\${escapeHtml(shortAddr(t.owner))}</td>
-                <td class="mono">\${escapeHtml(shortAddr(t.mint))}</td>
-                <td class="mono">\${escapeHtml(t.beforeAmount)}</td>
-                <td class="mono">\${escapeHtml(t.afterAmount)}</td>
-                <td class="\${t.deltaAmount >= 0 ? "delta-pos" : "delta-neg"}">\${t.deltaAmount >= 0 ? "+" : ""}\${t.deltaAmount}</td>
-              </tr>\`
-              )
-              .join("")}
-          </tbody>
-        </table>\`;
-    }
-    document.getElementById("diffsBody").innerHTML = html;
-    diffsCard.classList.remove("hidden");
-  } else {
-    diffsCard.classList.add("hidden");
-  }
-
-  // CPI Tree
-  const invocations = data.trace?.invocations || [];
-  document.getElementById("traceMetaLabel").textContent = \`\${invocations.length} root call(s)\`;
-  document.getElementById("cpiTreeBody").innerHTML = invocations.length
-    ? invocations.map(renderCpiNode).join("")
-    : \`<p class="muted">No program invocations recorded in runtime logs.</p>\`;
-
-  // Raw Logs
-  const rawLogs = data.rawLogs || [];
-  document.getElementById("rawLogCountLabel").textContent = \`\${rawLogs.length} line(s)\`;
-  document.getElementById("rawLogsPre").textContent = rawLogs.length
-    ? rawLogs.join("\\n")
-    : "(No logs returned by RPC)";
-
-  resultsSection.scrollIntoView({ behavior: "smooth", block: "start" });
-}
+.guard-demo-row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:12px 0; }
+.guard-report { margin-top:16px; overflow-wrap:anywhere; }
+.guard-metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin:16px 0; }
+.guard-metrics > div { border:1px solid rgba(148,163,184,.25); border-radius:8px; padding:12px; }
+.guard-metrics strong { display:block; font-size:1.15rem; margin-top:5px; }
+.guard-finding { display:flex; align-items:flex-start; gap:12px; padding:12px 0; border-top:1px solid rgba(148,163,184,.2); }
+.guard-finding p,.guard-instruction p { margin:4px 0; }
+.guard-instruction { padding:12px 0; border-top:1px solid rgba(148,163,184,.2); }
 `;
 
 // src/app.ts
@@ -4300,9 +4526,27 @@ function createApp() {
   app.get("/api/health", (c) => c.json({
     status: "ok",
     service: "soltrace",
-    version: "0.2.0",
+    version: "0.3.0",
     clusters: Object.values(CLUSTERS).map(({ id, label }) => ({ id, label }))
   }));
+  app.post("/api/guard", async (c) => {
+    try {
+      const body = await c.req.json();
+      if (!body || typeof body.transaction !== "string")
+        throw new Error("Field `transaction` (base64) is required.");
+      if (body.maxTransferSol !== undefined && typeof body.maxTransferSol !== "string")
+        throw new Error("Field `maxTransferSol` must be a decimal string.");
+      return c.json({ data: guardTransaction(body.transaction, body.maxTransferSol) });
+    } catch (error) {
+      return c.json({ error: { message: error instanceof Error ? error.message : "Unable to check transaction." } }, 400);
+    }
+  });
+  app.get("/api/guard/demo/:scenario", (c) => {
+    const scenario = c.req.param("scenario");
+    if (scenario !== "memo" && scenario !== "transfer" && scenario !== "approval")
+      return c.json({ error: { message: "Unknown demo." } }, 400);
+    return c.json({ data: { transaction: guardDemo(scenario) } });
+  });
   app.get("/api/samples", async (c) => {
     const cluster = parseCluster(c.req.query("cluster"));
     const customRpcUrl = c.req.query("rpcUrl");
